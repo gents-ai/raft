@@ -163,3 +163,18 @@ On `CollectionChanged`, query the current row for the group and reconcile
 against the last sample. The wake-up carries a collection name. Changes can
 coalesce or be missed, so refresh on startup and periodically. For a quorum
 alert, track the counter per replica and account for resets on restart.
+
+### Bootstrap and recovery
+
+Submit the same explicit, nonempty voter DID list and peer address map on
+each intended voter. Discovery supplies addresses only. An existing group
+rejects a mismatched voter set, pending membership, learners or a halt.
+Creation acknowledges local initialization. Confirm the membership on every
+replica and complete a quorum read before advertising readiness. Keep the
+views local to each replica. Give the operator exclusive use of the tool.
+
+On a halt, stop directing work to that replica, preserve its home, correct the
+storage issue and restart its actor. Check its identity, membership, progress
+and a fresh quorum read before returning it to service. Never rebootstrap a
+missing group automatically. A retry from a different principal has a
+different receipt scope. Reconcile the full document and version first.

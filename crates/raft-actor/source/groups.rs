@@ -631,29 +631,27 @@ impl MultiRaftActor {
         if group_id.is_empty() {
             return Err("group_id must be non-empty".into());
         }
-        if self.groups.contains_key(group_id) {
-            let st = self.groups[group_id].status_snapshot();
-            return Ok(json!({ "group_id": group_id, "voters": st.voters, "already_exists": true }));
-        }
-        self.refresh_peers(host);
-        let mut voters: Vec<String> = parsed
-            .get("voters")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if voters.is_empty() {
-            voters = self.known_peers.keys().cloned().collect();
-        }
-        if voters.is_empty() && !self.self_did.is_empty() {
-            voters.push(self.self_did.clone());
+        // Discovery supplies addresses, never voting authority.
+        let mut voters: Vec<String> = serde_json::from_value(parsed["voters"].clone())
+            .map_err(|_| "explicit voter DIDs required")?;
+        if voters.is_empty() || voters.iter().any(|did| did.trim().is_empty() || did != did.trim()) {
+            return Err("explicit nonempty voter DIDs required".into());
         }
         voters.sort();
-        voters.dedup();
-
+        if voters.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("duplicate bootstrap voter".into());
+        }
+        if let Some(group) = self.groups.get(group_id) {
+            let mut actual = group.raft.conf().voters.clone();
+            actual.sort();
+            if group.halted || group.raft.has_pending_conf() || actual != voters
+                || !group.raft.conf().learners.is_empty()
+            {
+                return Err("existing group is halted or differs from bootstrap membership".into());
+            }
+            return Ok(json!({ "group_id": group_id, "voters": voters, "already_exists": true }));
+        }
+        self.refresh_peers(host);
         let mut peer_addrs = self.known_peers.clone();
         if let Some(map) = parsed.get("peer_addrs").and_then(Value::as_object) {
             for (k, v) in map {

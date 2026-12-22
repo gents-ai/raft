@@ -105,3 +105,42 @@ fn failed_initial_status_does_not_hide_an_immediate_halt() {
     assert_eq!(row["commit_index"], 0);
     assert_eq!(row["quorum_lost"], false);
 }
+
+#[test]
+fn discovery_does_not_grant_votes_or_override_existing_membership() {
+    let mut c = SimCluster::new(3);
+    for voters in [
+        Value::Null,
+        json!([]),
+        json!([""]),
+        json!([1]),
+        json!(["a", "a"]),
+    ] {
+        let id = c.submit_cmd(
+            0,
+            "roles",
+            "bad",
+            "did:key:op",
+            json!({"op":"cluster_create","voters":voters}),
+        );
+        assert!(c.call_reply(0, &id).is_err());
+    }
+    assert!(!c.hosts[0].docs.contains_key("RaftGroupStatus"));
+    c.create_group("roles");
+    let id = c.submit_cmd(
+        0,
+        "roles",
+        "different",
+        "did:key:op",
+        json!({"op":"cluster_create","voters":[c.dids[0]]}),
+    );
+    assert!(c.call_reply(0, &id).is_err());
+    let id = c.submit_cmd(
+        0,
+        "roles",
+        "same",
+        "did:key:op",
+        json!({"op":"cluster_create","voters":[c.dids[2],c.dids[0],c.dids[1]]}),
+    );
+    assert_eq!(c.call_ok(0, &id)["already_exists"], true);
+}
