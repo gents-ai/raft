@@ -89,3 +89,32 @@ identical on both branches survive. Conflict markers persist outside the live
 collection budget. The actor has no operator command to reconcile forks or
 clear markers. Treat a conflict as requiring offline recovery from the source
 checkpoints.
+
+### Watching a document
+
+Subscribe on each replica through the normal Defra GraphQL stream. Arm the
+subscription before querying the same selection for a snapshot. Repeat on
+reconnect. A Raft delete updates the same row with `deleted = true`, so leave
+that field out of the filter when watching withdrawals.
+
+```graphql
+subscription {
+  RaftDocumentView(filter: {
+    group_id: {_eq: "directory"}, collection: {_eq: "Roles"}, document_id: {_eq: "archive"}
+  }) {
+    _docID version deleted body_json updated_at_index
+  }
+}
+```
+
+The actor publishes changes after local application of a majority-committed
+entry. A follower can lag. `RaftGroupStatus.last_log_index` includes uncommitted
+proposals. Only `commit_index` and `applied_index` describe the committed and
+locally applied prefixes. These status projections can lag the event.
+
+An event may arrive before the client receives its write reply. Losing the
+reply leaves the outcome unknown. A later election may still commit the entry.
+An exact retry returns the retained receipt without republishing the document.
+Views can coalesce updates during catch-up or repeat a version on recovery.
+Use the highest observed version as a lower bound and re-read through the
+leader for decisions. Direct edits to a view can also produce Defra events.

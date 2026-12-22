@@ -11,6 +11,7 @@ type RaftGroupStatus {
   role: String
   term: Int
   leader_did: String
+  last_log_index: Int
   commit_index: Int
   applied_index: Int
   voters_json: String

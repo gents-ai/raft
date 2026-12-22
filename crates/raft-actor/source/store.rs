@@ -123,6 +123,7 @@ pub struct GroupStatusSnapshot {
     pub role: Role,
     pub term: u64,
     pub leader_did: Option<String>,
+    pub last_log_index: u64,
     pub commit_index: u64,
     pub applied_index: u64,
     pub voters: Vec<String>,
@@ -385,6 +386,7 @@ where
     fields.insert("role".into(), json!(role_str(st.role)));
     fields.insert("term".into(), json!(gql_i64(st.term)));
     fields.insert("leader_did".into(), json!(st.leader_did.as_deref().unwrap_or("")));
+    fields.insert("last_log_index".into(), json!(gql_i64(st.last_log_index)));
     fields.insert("commit_index".into(), json!(gql_i64(st.commit_index)));
     fields.insert("applied_index".into(), json!(gql_i64(st.applied_index)));
     fields.insert(

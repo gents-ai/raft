@@ -137,6 +137,7 @@ impl GroupRuntime {
             role: self.raft.role(),
             term: self.raft.current_term(),
             leader_did: self.raft.leader_did().map(str::to_owned),
+            last_log_index: self.raft.last_index(),
             commit_index: self.raft.commit_index(),
             applied_index: self.sm.last_applied(),
             voters: self.raft.conf().voters.clone(),
@@ -896,6 +897,7 @@ impl MultiRaftActor {
                                 }
                             }
                         }
+                        status_dirty = true;
                         match persist_entries_ops(group_id, truncate_from, &entries) {
                             Ok(ops) => kv_ops.extend(ops),
                             Err(err) => {
@@ -1062,7 +1064,11 @@ impl MultiRaftActor {
                             };
                             let cmd_for_dirty = env.cmd.clone();
                             let (result_idx, out) = g.sm.apply_replicated(entry.index, entry.term, env);
-                            dirty_views.record(&cmd_for_dirty, &out);
+                            // A replay returns its original receipt. Rewriting its view
+                            // would publish a second change for the same decision.
+                            if result_idx == entry.index {
+                                dirty_views.record(&cmd_for_dirty, &out);
+                            }
                             let pruned = g.sm.drain_pruned_views();
                             dirty_views.task_ids.extend(pruned.task_ids);
                             dirty_views.lease_names.extend(pruned.lease_names);

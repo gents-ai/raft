@@ -205,3 +205,38 @@ fn outstanding_document_reads_are_bounded_per_group_and_expire() {
     assert_eq!(response["document"], Value::Null);
     assert_eq!(response["consistency"], "quorum");
 }
+
+#[test]
+fn document_projection_waits_for_a_majority_but_not_every_member() {
+    let (mut c, leader) = documents_cluster();
+    let lagging = (leader + 1) % 3;
+    let voter = (leader + 2) % 3;
+    c.isolated.insert(leader);
+    let before = c.hosts[leader].kv_batches;
+    let id = c.submit_cmd(leader, "fleet", "propose", "did:key:op", put_host("a", 0));
+    c.drive(2);
+    assert!(c.hosts[leader].kv_batches > before);
+    assert!(!c.hosts[leader].call_replies.contains_key(&id));
+    for host in &c.hosts {
+        assert!(!host.docs.contains_key("RaftDocumentView"));
+    }
+    c.isolated.remove(&leader);
+    c.isolated.insert(lagging);
+    c.drive(10);
+    let version = c.call_ok(leader, &id)["output"]["version"].clone();
+    assert!(version.as_u64().unwrap() > 0);
+    for i in [leader, voter] {
+        assert_eq!(c.hosts[i].docs["RaftDocumentView"][0]["version"], version);
+    }
+    assert!(!c.hosts[lagging].docs.contains_key("RaftDocumentView"));
+    let before = c.hosts[leader].docs["RaftDocumentView"].clone();
+    doc_call(&mut c, leader, "propose", put_host("a", 0));
+    doc_call(&mut c, leader, "stale", put_host("a", 0));
+    assert_eq!(before, c.hosts[leader].docs["RaftDocumentView"]);
+    c.isolated.remove(&lagging);
+    c.drive(50);
+    assert_eq!(
+        c.hosts[lagging].docs["RaftDocumentView"][0]["version"],
+        version
+    );
+}
