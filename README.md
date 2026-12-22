@@ -21,6 +21,39 @@ Install the `gents/raft` pack on any P2P-enabled Gents nodes and Gents's `PackAc
 | `crates/raft-actor/` | Persistent `wasm32-wasip1` Multi-Raft background actor (`pack/plugins/raft_actor.afb`, sealed manifold) speaking Gents's `gents::host_call` seam |
 | `pack/cases/` | Native Gents `eval_definitions` sidecars (`cluster_kv_cas.json`, `fenced_lease_and_queue.json`, `checkpoint_recovery_lineage.json`) asserting committed documents and behavior |
 
+## Try a shared compute handoff
+
+Can a second worker finish a test when the sender goes away and the queue
+elects a new leader? From the repository root, run this with stable Rust.
+
+```sh
+cargo test --locked --manifest-path crates/raft-actor/Cargo.toml shared_compute -- --nocapture
+```
+
+The [demo](crates/raft-actor/shared_compute.rs) uses the native Raft actor
+with three in-memory voters, simulated transport and a simulated clock.
+Two local child processes run the same real Rust test. Cargo fetches the
+locked dependencies on the first run. No Gents installation is required.
+
+1. A sender enqueues the test name and binary digest, then leaves. Worker A
+   claims the task and finishes. The demo holds back A's acknowledgement.
+2. Isolate the leader. The new leader respects A's lease. B finds the queue
+   empty until the clock reaches expiry, then claims the same task with a
+   higher fencing token.
+3. Deliver A's result first. Check that A gets `stale_token` and that B
+   also gets `stale_token` if it presents A's old token. B's own token
+   gets `acked`. Replay that request and reconnect the old leader.
+
+Look for `All three replicas agree on B's result.` and one passing test.
+Both executions ran. The queue selected one result. A separate system
+publishing an artifact or performing a side effect must enforce the same
+decision at publication time.
+
+This is the optional shared board for a pool with an available majority.
+Helpers still decide capacity locally. A sender that owns placement can
+use the direct path independently. Source transfer, shared caches and
+real network transport are outside this test.
+
 ## Usage (`script` JS API)
 
 ```js
@@ -50,7 +83,7 @@ the foreground tool in `pack/plugins/raft/` and writes the generated
 or the pack from the registry.
 
 ```bash
-make verify      # Lean zero-sorry + lake build + 27 TLA+ Green/Red TLC configs + live TLC trace validation + 31 conformance & zero-tokio checks + 141-seed WGL chaos + 15k-step wire & CoordSM fuzzer + 16 etcd-io/raft edge cases + 9 raft_actor tests + wasm32-wasip1 .afb build
+make verify      # Lean zero-sorry + lake build + 27 TLA+ Green/Red TLC configs + live TLC trace validation + 31 conformance & zero-tokio checks + 141-seed WGL chaos + 15k-step wire & CoordSM fuzzer + 16 etcd-io/raft edge cases + raft_actor tests + wasm32-wasip1 .afb build
 make maelstrom   # Runs Jepsen Maelstrom lin-kv (Knossos linearizable) and txn-rw-register (Elle strict-serializable) under 3-node & 5-node --nemesis partition chaos
 make actor-build # Compiles crates/raft-actor -> pack/plugins/raft_actor.afb (wasm32-wasip1, LTO-stripped)
 make pack-build  # Builds, verifies, checks, and tests the gents/raft pack archive
