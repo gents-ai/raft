@@ -21,8 +21,12 @@ pub fn cbor_decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 
 #[derive(Debug, Default)]
 pub struct ViewDocCache {
+    // Time and prune policy of a deferred document reconciliation.
+    retry_documents: Option<(u64, bool)>,
     pub status_doc_id: Option<String>,
     pub config_doc_id: Option<String>,
+    pub collection_doc_ids: BTreeMap<String, String>,
+    pub document_doc_ids: BTreeMap<String, String>,
     pub kv_doc_ids: BTreeMap<String, String>,
     pub lease_doc_ids: BTreeMap<String, String>,
     pub task_doc_ids: BTreeMap<String, String>,
@@ -31,6 +35,8 @@ pub struct ViewDocCache {
 #[derive(Debug, Default)]
 pub struct DirtyViews {
     pub tuning: bool,
+    pub collections: BTreeSet<String>,
+    pub documents: BTreeSet<(String, String)>,
     pub kv_keys: BTreeSet<String>,
     pub lease_names: BTreeSet<String>,
     pub task_ids: BTreeSet<String>,
@@ -39,6 +45,17 @@ pub struct DirtyViews {
 impl DirtyViews {
     pub fn record(&mut self, cmd: &CoordCommand, out: &CoordOutput) {
         match cmd {
+            CoordCommand::CollectionCreate { collection, .. } => {
+                if matches!(out, CoordOutput::Document { version: Some(_), .. }) {
+                    self.collections.insert(collection.clone());
+                }
+            }
+            CoordCommand::DocPut { collection, id, .. }
+            | CoordCommand::DocDelete { collection, id, .. } => {
+                if matches!(out, CoordOutput::Document { version: Some(_), .. }) {
+                    self.documents.insert((collection.clone(), id.clone()));
+                }
+            }
             CoordCommand::KvPut { key, .. }
             | CoordCommand::KvCas { key, .. }
             | CoordCommand::KvDelete { key, .. } => {
@@ -75,6 +92,8 @@ impl DirtyViews {
 
     pub fn is_empty(&self) -> bool {
         !self.tuning
+            && self.collections.is_empty()
+            && self.documents.is_empty()
             && self.kv_keys.is_empty()
             && self.lease_names.is_empty()
             && self.task_ids.is_empty()
@@ -411,6 +430,25 @@ pub fn project_group_config<H>(
     );
 }
 
+fn collection_fields(c: &defra_raft_core::Collection) -> Map<String, Value> {
+    Map::from_iter([
+        ("fields".into(), json!(c.schema)),
+        ("version".into(), json!(gql_i64(c.version))),
+    ])
+}
+
+fn document_fields(name: &str, id: &str, doc: &defra_raft_core::Document) -> Map<String, Value> {
+    Map::from_iter([
+        ("collection".into(), json!(name)),
+        ("document_id".into(), json!(id)),
+        ("version".into(), json!(gql_i64(doc.version))),
+        ("deleted".into(), json!(doc.body.is_none())),
+        // Preserve JSON in a string. Gents currently renders a
+        // nested empty GraphQL array as null, changing the document.
+        ("body_json".into(), json!(doc.body.as_ref().map(|b| json!(b).to_string()))),
+    ])
+}
+
 fn kv_fields(e: &KvEntry) -> Map<String, Value> {
     let mut f = Map::new();
     f.insert("value".into(), json!(e.value));
@@ -453,11 +491,13 @@ fn reconcile_view<H, T, FK, FF>(
     key_of: FK,
     fields_of: FF,
     doc_cache: &mut BTreeMap<String, String>,
-) where
+) -> bool
+where
     H: HostClient,
     FK: Fn(&T) -> &str,
     FF: Fn(&T, bool) -> Map<String, Value>,
 {
+    let mut ok = true;
     doc_cache.clear();
     let Ok(rows) = host.doc_query(
         collection,
@@ -465,7 +505,7 @@ fn reconcile_view<H, T, FK, FF>(
         Some(json!({ "group_id": { "_eq": group_id } })),
         Some(256),
     ) else {
-        return;
+        return false;
     };
     let truncated = rows.len() >= 256;
     let mut existing: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -500,10 +540,10 @@ fn reconcile_view<H, T, FK, FF>(
         if let Some(id) = ids.first() {
             let mut fields = fields_of(item, false);
             fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
-            let _ = host.doc_update(collection, id, fields);
+            ok &= host.doc_update(collection, id, fields).is_ok();
             doc_cache.insert(key.to_owned(), id.clone());
             for dup in ids.iter().skip(1) {
-                let _ = host.doc_delete(collection, dup);
+                ok &= host.doc_delete(collection, dup).is_ok();
             }
         } else {
             let mut fields = fields_of(item, true);
@@ -515,14 +555,17 @@ fn reconcile_view<H, T, FK, FF>(
             fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
             if let Ok(Some(id)) = host.doc_create(collection, fields) {
                 doc_cache.insert(key.to_owned(), id);
+            } else {
+                ok = false;
             }
         }
     }
     if prune_stale {
         for stale in existing.into_values().flatten() {
-            let _ = host.doc_delete(collection, &stale);
+            ok &= host.doc_delete(collection, &stale).is_ok();
         }
     }
+    ok
 }
 
 struct ViewTarget<'a> {
@@ -539,7 +582,8 @@ fn upsert_single_view<H, T, FF>(
     item: Option<&T>,
     fields_of: FF,
     doc_cache: &mut BTreeMap<String, String>,
-) where
+) -> bool
+where
     H: HostClient,
     FF: Fn(&T, bool) -> Map<String, Value>,
 {
@@ -550,7 +594,7 @@ fn upsert_single_view<H, T, FF>(
                 let mut fields = fields_of(val, false);
                 fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
                 if host.doc_update(collection, &doc_id, fields).is_ok() {
-                    return;
+                    return true;
                 }
                 doc_cache.remove(key);
             }
@@ -566,10 +610,12 @@ fn upsert_single_view<H, T, FF>(
                 if let Some(doc_id) = rows.first().and_then(|r| r.get("_docID")).and_then(Value::as_str) {
                     let mut fields = fields_of(val, false);
                     fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
-                    let _ = host.doc_update(collection, doc_id, fields);
+                    let ok = host.doc_update(collection, doc_id, fields).is_ok();
                     doc_cache.insert(key.to_owned(), doc_id.to_owned());
-                    return;
+                    return ok;
                 }
+            } else {
+                return false;
             }
             let mut fields = fields_of(val, true);
             fields.insert("group_id".into(), json!(group_id));
@@ -577,12 +623,13 @@ fn upsert_single_view<H, T, FF>(
             fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
             if let Ok(Some(id)) = host.doc_create(collection, fields) {
                 doc_cache.insert(key.to_owned(), id);
+            } else {
+                return false;
             }
         }
         None => {
             if let Some(doc_id) = doc_cache.remove(key) {
-                let _ = host.doc_delete(collection, &doc_id);
-                return;
+                return host.doc_delete(collection, &doc_id).is_ok();
             }
             if let Ok(rows) = host.doc_query(
                 collection,
@@ -595,12 +642,48 @@ fn upsert_single_view<H, T, FF>(
             ) {
                 for row in rows {
                     if let Some(doc_id) = row.get("_docID").and_then(Value::as_str) {
-                        let _ = host.doc_delete(collection, doc_id);
+                        if host.doc_delete(collection, doc_id).is_err() { return false; }
                     }
                 }
             }
         }
     }
+    true
+}
+
+pub fn retry_documents<H: HostClient>(
+    host: &mut H, group_id: &str, state: &CoordState, cache: &mut ViewDocCache,
+) {
+    if let Some((deadline, prune)) = cache.retry_documents {
+        if host.monotonic_ms() >= deadline {
+            project_documents(host, group_id, state, cache, prune);
+        }
+    }
+}
+
+fn project_documents<H: HostClient>(
+    host: &mut H, group_id: &str, state: &CoordState, cache: &mut ViewDocCache, prune_stale: bool,
+) {
+    let idx = state.last_applied_index;
+    // The first slash separates the collection (a GraphQL identifier) from
+    // the arbitrary document ID. Both views fit a single reconciliation page.
+    let collections: Vec<_> = state.collections.iter().collect();
+    let documents: Vec<_> = state.collections.iter().flat_map(|(name, c)| {
+        c.documents.iter().map(move |(id, doc)| (format!("{name}/{id}"), name, id, doc))
+    }).collect();
+    let schemas_ok = reconcile_view(
+        host, "RaftCollectionView", "collection", group_id, idx, prune_stale, &collections,
+        |row| row.0, |row, _| collection_fields(row.1), &mut cache.collection_doc_ids,
+    );
+    let docs_ok = reconcile_view(
+        host, "RaftDocumentView", "document_key", group_id, idx, prune_stale, &documents,
+        |row| &row.0, |row, _| document_fields(row.1, row.2, row.3), &mut cache.document_doc_ids,
+    );
+    cache.retry_documents = if schemas_ok && docs_ok {
+        None
+    } else {
+        Some((host.monotonic_ms().saturating_add(1_000), prune_stale))
+    };
 }
 
 /// Full view reconciliation used on group creation, snapshot install (`prune_stale = true`),
@@ -616,6 +699,7 @@ pub fn project_coord_state<H>(
 {
     let idx = state.last_applied_index;
     project_group_config(host, group_id, &state.tuning, cache);
+    project_documents(host, group_id, state, cache, prune_stale);
     reconcile_view(
         host,
         "RaftKvView",
@@ -667,6 +751,29 @@ pub fn project_dirty_views<H>(
     let applied_index = state.last_applied_index;
     if dirty.tuning {
         project_group_config(host, group_id, &state.tuning, cache);
+    }
+    let mut ok = true;
+    for name in &dirty.collections {
+        if let Some(c) = state.collections.get(name) {
+            ok &= upsert_single_view(
+                host, ViewTarget { collection: "RaftCollectionView", key_field: "collection",
+                    group_id, key: name, applied_index },
+                Some(c), |c, _| collection_fields(c), &mut cache.collection_doc_ids,
+            );
+        }
+    }
+    for (name, id) in &dirty.documents {
+        if let Some(doc) = state.collections.get(name).and_then(|c| c.documents.get(id)) {
+            let key = format!("{name}/{id}");
+            ok &= upsert_single_view(
+                host, ViewTarget { collection: "RaftDocumentView", key_field: "document_key",
+                    group_id, key: &key, applied_index },
+                Some(doc), |doc, _| document_fields(name, id, doc), &mut cache.document_doc_ids,
+            );
+        }
+    }
+    if !ok && cache.retry_documents.is_none() {
+        cache.retry_documents = Some((host.monotonic_ms().saturating_add(1_000), false));
     }
     for key in &dirty.kv_keys {
         let item = state.kv.iter().find(|e| e.key == *key);

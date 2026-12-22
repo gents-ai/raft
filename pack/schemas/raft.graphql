@@ -70,3 +70,22 @@ type RaftCheckpoint {
   state_sha256: String
   state_json: String
 }
+
+type RaftCollectionView {
+  group_id: String @index
+  collection: String @index
+  fields: JSON
+  version: Int
+  updated_at_index: Int
+}
+
+type RaftDocumentView {
+  group_id: String @index
+  collection: String @index
+  document_id: String @index
+  document_key: String @index
+  body_json: String
+  deleted: Boolean @index
+  version: Int
+  updated_at_index: Int
+}

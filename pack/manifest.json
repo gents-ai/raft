@@ -3,10 +3,10 @@
   "namespace": "gents",
   "name": "raft",
   "version": "0.1.0",
-  "description": "Ad hoc Multi-Raft consensus clusters, linearizable coordination primitives (KV/CAS, fenced leases, durable task queues, swarm barriers, quorum votes), and DAG-anchored checkpoint recovery running purely as a Gents WASM background pack actor.",
+  "description": "Ad hoc Multi-Raft consensus clusters, schema-bound document collections, linearizable coordination primitives (KV/CAS, fenced leases, durable task queues, swarm barriers, quorum votes), and DAG-anchored checkpoint recovery running purely as a Gents WASM background pack actor.",
   "authors": ["gents-ai contributors"],
   "repository": "https://github.com/gents-ai/raft",
-  "tags": ["raft", "consensus", "coordination", "kv", "leases", "queues", "actor"],
+  "tags": ["raft", "consensus", "coordination", "documents", "kv", "leases", "queues", "actor"],
   "dependencies": [],
   "schemas": [
     "schemas/raft.graphql"
@@ -32,6 +32,8 @@
           "RaftGroupStatus",
           "RaftGroupConfig",
           "RaftKvView",
+          "RaftCollectionView",
+          "RaftDocumentView",
           "RaftLeaseView",
           "RaftTaskView",
           "RaftCheckpoint"
@@ -64,7 +66,7 @@
       "host_imports": ["host_call"],
       "actor": {
         "local_kv": true,
-        "p2p_protocols": ["raft/rpc/1"],
+        "p2p_protocols": ["raft/rpc/2"],
         "watch_collections": [
           "RaftPeer",
           "RaftGroupStatus",
@@ -84,6 +86,8 @@
           "RaftGroupStatus",
           "RaftGroupConfig",
           "RaftKvView",
+          "RaftCollectionView",
+          "RaftDocumentView",
           "RaftLeaseView",
           "RaftTaskView",
           "RaftCheckpoint"

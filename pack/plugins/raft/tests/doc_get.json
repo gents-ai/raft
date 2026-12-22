@@ -1,0 +1,18 @@
+{
+  "input": {
+    "argv": ["doc", "get", "fleet", "Hosts", "mini-1"],
+    "options": {}
+  },
+  "expect": {
+    "actor_calls": {
+      "requests": [{
+        "id": "c1",
+        "actor": "raft_actor",
+        "payload": {
+          "group_id": "fleet",
+          "command": {"op": "doc_get", "collection": "Hosts", "id": "mini-1", "consistency": "quorum"}
+        }
+      }]
+    }
+  }
+}

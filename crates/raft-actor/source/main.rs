@@ -73,7 +73,11 @@ mod tests {
     use serde_json::{json, Map, Value};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+    include!("../document_tests.rs");
+
     struct SimNode {
+        now_ms: u64,
+        fail_documents: bool,
         did: String,
         addr: String,
         kv: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -94,6 +98,8 @@ mod tests {
     impl SimNode {
         fn new(did: &str, addr: &str) -> Self {
             Self {
+                now_ms: 0,
+                fail_documents: false,
                 did: did.to_owned(),
                 addr: addr.to_owned(),
                 kv: BTreeMap::new(),
@@ -130,8 +136,13 @@ mod tests {
     }
 
     impl HostClient for SimNode {
+        fn monotonic_ms(&self) -> u64 { self.now_ms }
+
         fn raw_call(&mut self, req: &Value) -> Result<Value, String> {
             let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+            if self.fail_documents && req["collection"] == "RaftDocumentView" {
+                return Err("projection unavailable".into());
+            }
             match op {
                 "node_info" => Ok(json!({
                     "ok": true,
@@ -376,6 +387,7 @@ mod tests {
                 self.step += 1;
                 let now_ms = self.step * 50;
                 for i in 0..self.hosts.len() {
+                    self.hosts[i].now_ms = now_ms;
                     self.actors[i].on_tick(&mut self.hosts[i], now_ms);
                 }
                 for src in 0..self.hosts.len() {

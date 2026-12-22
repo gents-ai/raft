@@ -1,3 +1,6 @@
+#[path = "document_reads.rs"]
+mod document_reads;
+
 use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -19,7 +22,7 @@ use crate::store::{
     ViewDocCache,
 };
 
-pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/1";
+pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/2";
 const BULK_THRESHOLD_BYTES: usize = 48 * 1024;
 const MAX_RETAINED_CHECKPOINTS: usize = 8;
 const CHECKPOINT_EVERY_COMPACTIONS: u64 = 16;
@@ -91,6 +94,7 @@ struct GroupRuntime {
     last_status_header: Option<StatusHeader>,
     last_status_ms: u64,
     status_dirty: bool,
+    reads: document_reads::Reads,
     pending_cmd_calls: BTreeMap<(u64, u64), PendingCallMeta>,
     pending_conf_calls: BTreeMap<(u64, u64), PendingCallMeta>,
     view_cache: ViewDocCache,
@@ -202,6 +206,7 @@ impl GroupRuntime {
             last_status_header: None,
             last_status_ms: 0,
             status_dirty: false,
+            reads: Default::default(),
             pending_cmd_calls: BTreeMap::new(),
             pending_conf_calls: BTreeMap::new(),
             view_cache: ViewDocCache::default(),
@@ -286,6 +291,7 @@ impl MultiRaftActor {
             };
             self.execute_actions(host, &gid, actions);
             if let Some(g) = self.groups.get_mut(&gid) {
+                crate::store::retry_documents(host, &gid, g.sm.state(), &mut g.view_cache);
                 if g.status_dirty {
                     g.maybe_project_status(host, self.last_now_ms, false);
                 }
@@ -483,6 +489,18 @@ impl MultiRaftActor {
         H: HostClient,
     {
         match parsed.get("op").and_then(Value::as_str) {
+            Some("doc_get" | "doc_list") => {
+                self.read_document(host, group_id, &meta.call_id, parsed);
+                None
+            }
+            Some("collection_create" | "doc_put" | "doc_delete")
+                if principal.is_empty()
+                    || meta.request_id.as_ref().is_none_or(|id| id.trim().is_empty() || id.len() > 128)
+                    || self.groups.get(group_id).is_none_or(|g| g.halted) =>
+            {
+                Self::reply_call_err(host, &meta.call_id, "document write requires a live group, caller and request_id (1..128 bytes)");
+                None
+            }
             Some("cluster_create") => {
                 match self.handle_cluster_create(host, group_id, &parsed) {
                     Ok(mut res) => {
@@ -921,7 +939,12 @@ impl MultiRaftActor {
                         );
                         g.raft.set_election_timeout_ticks(next_timeout);
                     }
-                    RaftAction::ReadIndexReady { .. } | RaftAction::ReadIndexFailed { .. } => {}
+                    RaftAction::ReadIndexReady { request_id, read_index } => {
+                        g.confirm_read(request_id, read_index);
+                    }
+                    RaftAction::ReadIndexFailed { request_id, reason } => {
+                        g.fail_read(host, request_id, &reason);
+                    }
                 }
             }
         }
@@ -1091,6 +1114,7 @@ impl MultiRaftActor {
         // Fail pending sibling calls if this node stepped down from Leader.
         let mut stepdown_errors = Vec::new();
         if let Some(g) = self.groups.get_mut(group_id) {
+            g.finish_reads(host);
             if g.raft.role() != Role::Leader {
                 for ((term, index), meta) in std::mem::take(&mut g.pending_cmd_calls) {
                     stepdown_errors.push((
@@ -1175,6 +1199,7 @@ impl MultiRaftActor {
         H: HostClient,
     {
         g.halted = true;
+        g.finish_reads(host);
         for (_, meta) in std::mem::take(&mut g.pending_cmd_calls) {
             Self::reply_call_err(host, &meta.call_id, reason);
         }

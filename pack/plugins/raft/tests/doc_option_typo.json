@@ -1,0 +1,7 @@
+{
+  "input": {
+    "argv": ["doc", "get", "fleet", "Hosts", "mini-1"],
+    "options": {"consitency": "local"}
+  },
+  "expect": {"error": "unknown option `consitency` for doc_get", "next_call": {"argv": ["help"]}}
+}
