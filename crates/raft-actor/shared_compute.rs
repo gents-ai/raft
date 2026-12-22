@@ -1,4 +1,5 @@
 // Compiled only inside the native actor test harness.
+#[cfg(not(target_arch = "wasm32"))]
 mod shared_compute {
     use super::{json, SimCluster, Value};
     use defra_raft_core::node::sha256_hex;
@@ -12,6 +13,10 @@ mod shared_compute {
     const B: &str = "did:key:worker-b";
 
     fn submit(c: &mut SimCluster, caller: &str, id: &str, cmd: Value) -> Value {
+        receipt(c, caller, id, cmd)["output"].take()
+    }
+
+    fn receipt(c: &mut SimCluster, caller: &str, id: &str, cmd: Value) -> Value {
         let leader = c.leader(GROUP).expect("reachable leader");
         let call = c.submit_cmd(leader, GROUP, id, caller, cmd);
         for _ in 0..80 {
@@ -20,7 +25,7 @@ mod shared_compute {
                 let reply = c.call_ok(leader, &call);
                 assert_eq!(reply["request_id"], id);
                 assert_eq!(reply["status"], "committed");
-                return reply["output"].clone();
+                return reply.clone();
             }
         }
         panic!("no response for {id}");
@@ -44,7 +49,15 @@ mod shared_compute {
         assert_eq!(claim["outcome"], "claimed");
         assert_eq!(claim["task_id"], TASK);
         assert_eq!(claim["payload"], payload);
-        let output = Command::new(std::env::current_exe().unwrap())
+        let binary = std::env::current_exe().unwrap();
+        let input: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(input["test"], TEST);
+        assert_eq!(
+            input["binary_sha256"],
+            sha256_hex(&std::fs::read(&binary).unwrap())
+        );
+        let _: fn() = super::lease_and_task_queue_fencing_across_cluster;
+        let output = Command::new(binary)
             .args(["--exact", TEST, "--format", "pretty"])
             .output()
             .unwrap();
@@ -84,8 +97,13 @@ mod shared_compute {
 
         let a = claim(&mut c, A, "claim-a");
         assert_eq!(a["attempts"], 1);
+        assert_eq!(c.hosts[first].docs["RaftTaskView"][0]["holder_did"], A);
         let delayed = run(A, &a, &payload);
         c.isolated.insert(first);
+        // A sends the acknowledgement to the old leader before it knows
+        // about the partition. Its local proposal must never win.
+        let stranded = c.submit_cmd(first, GROUP, "stranded", A, delayed.clone());
+        assert!(!c.hosts[first].call_replies.contains_key(&stranded));
         let next = c.wait_leader(GROUP);
         assert_ne!(first, next);
         assert_eq!(claim(&mut c, B, "too-early")["outcome"], "empty");
@@ -95,14 +113,27 @@ mod shared_compute {
         let expiry = a["expires_at_tick"].as_u64().unwrap();
         let now = c.step * SimCluster::STEP_MS;
         assert!(expiry > now && expiry <= now + LEASE_MS);
-        c.drive((expiry - now).div_ceil(SimCluster::STEP_MS));
+        c.drive((expiry - now) / SimCluster::STEP_MS - 1);
+        assert_eq!((c.step + 1) * SimCluster::STEP_MS, expiry);
+        let early = c.submit_cmd(
+            next, GROUP, "last-step", B,
+            json!({"op":"task_claim", "queue":"ci", "worker_did":"", "ttl_ticks":LEASE_MS, "now_tick":0})
+        );
+        c.drive(1);
+        assert_eq!(c.step * SimCluster::STEP_MS, expiry);
+        // Isolate expiry from reassignment. This is still A's token.
+        assert_eq!(
+            submit(&mut c, A, "at-expiry", delayed.clone())["outcome"],
+            "stale_token"
+        );
+        assert_eq!(c.call_ok(next, &early)["output"]["outcome"], "empty");
         let b = claim(&mut c, B, "claim-b");
         assert_eq!(b["attempts"], 2);
         assert!(b["fencing_token"].as_u64().unwrap() > a["fencing_token"].as_u64().unwrap());
+        assert_eq!(c.hosts[next].docs["RaftTaskView"][0]["holder_did"], B);
         let current = run(B, &b, &payload);
 
-        // Deliver the expired worker's result first. A committed command can
-        // still have a rejected application outcome.
+        // A committed command can still have a rejected application outcome.
         let late = submit(&mut c, A, "late", delayed);
         assert_eq!(late["outcome"], "stale_token");
         // Check the token independently of the caller identity.
@@ -112,12 +143,27 @@ mod shared_compute {
             submit(&mut c, B, "wrong-token", wrong_token)["outcome"],
             "stale_token"
         );
-        let done = submit(&mut c, B, "done", current.clone());
-        assert_eq!(done["outcome"], "acked");
-        assert_eq!(submit(&mut c, B, "done", current.clone()), done);
-        println!("A rejected as stale. B accepted. Replaying B returned the same outcome.");
-
+        // Even the current token cannot change the authenticated holder.
+        assert_eq!(
+            submit(&mut c, A, "wrong-holder", current.clone())["outcome"],
+            "stale_token"
+        );
+        let done = receipt(&mut c, B, "done", current.clone());
+        assert_eq!(done["output"]["outcome"], "acked");
+        // B lost the response. Retry the same request ID through a new leader.
         c.isolated.remove(&first);
+        c.drive(20);
+        assert!(c.call_reply(first, &stranded).is_err());
+        c.isolated.insert(next);
+        assert_ne!(c.wait_leader(GROUP), next);
+        assert_eq!(receipt(&mut c, B, "done", current.clone()), done);
+        assert_eq!(
+            submit(&mut c, B, "new-id", current.clone())["outcome"],
+            "already_terminal"
+        );
+        println!("A rejected as stale. B accepted. Replaying B returned the original receipt after a second election.");
+
+        c.isolated.remove(&next);
         for _ in 0..80 {
             c.drive(1);
             if c.hosts.iter().all(|host| {
@@ -130,6 +176,7 @@ mod shared_compute {
                 task["task_id"] == TASK
                     && task["status"] == "completed"
                     && task["attempts"] == 2
+                    && task["holder_did"] == B
                     && task["fencing_token"] == b["fencing_token"]
                     && task["result"] == current["result"]
             }) {

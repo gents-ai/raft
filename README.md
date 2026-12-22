@@ -35,14 +35,16 @@ with three in-memory voters, simulated transport and a simulated clock.
 Two local child processes run the same real Rust test. Cargo fetches the
 locked dependencies on the first run. No Gents installation is required.
 
-1. A sender enqueues the test name and binary digest, then leaves. Worker A
-   claims the task and finishes. The demo holds back A's acknowledgement.
-2. Isolate the leader. The new leader respects A's lease. B finds the queue
-   empty until the clock reaches expiry, then claims the same task with a
-   higher fencing token.
-3. Deliver A's result first. Check that A gets `stale_token` and that B
-   also gets `stale_token` if it presents A's old token. B's own token
-   gets `acked`. Replay that request and reconnect the old leader.
+1. The sender enqueues a test name and binary digest. A claims it and
+   runs the test. A sends its result to the isolated leader, which cannot
+   commit it.
+2. The new leader respects A's claim through the last step before expiry.
+   A's acknowledgement at expiry fails even before B claims the task.
+3. B claims the task and runs the same test. Try A's late result, B with
+   A's token and A with B's token. Only B with its own token succeeds.
+4. Reconnect the old leader and force a second election. Retrying B's
+   acknowledgement with the same request ID returns the original commit
+   index and outcome. A new request ID gets `already_terminal`.
 
 Look for `All three replicas agree on B's result.` and one passing test.
 Both executions ran. The queue selected one result. A separate system
@@ -52,7 +54,8 @@ decision at publication time.
 This is the optional shared board for a pool with an available majority.
 Helpers still decide capacity locally. A sender that owns placement can
 use the direct path independently. Source transfer, shared caches and
-real network transport are outside this test.
+real network transport are outside this test. The harness supplies caller
+identities and a shared simulated clock. It does not model clock skew.
 
 ## Usage (`script` JS API)
 
