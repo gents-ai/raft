@@ -26,16 +26,7 @@ pub const RAFT_RPC_PROTOCOL: &str = "raft/rpc/2";
 const BULK_THRESHOLD_BYTES: usize = 48 * 1024;
 const MAX_RETAINED_CHECKPOINTS: usize = 8;
 const CHECKPOINT_EVERY_COMPACTIONS: u64 = 16;
-const STATUS_HEARTBEAT_MS: u64 = 1_000;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StatusHeader {
-    role: Role,
-    term: u64,
-    leader_did: Option<String>,
-    voters: Vec<String>,
-    learners: Vec<String>,
-}
+const STATUS_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaftEnvelope {
@@ -91,9 +82,10 @@ struct GroupRuntime {
     last_stamped_tick: u64,
     uncompacted_applied: u64,
     compactions_since_checkpoint: u64,
-    last_status_header: Option<StatusHeader>,
+    last_status: Option<GroupStatusSnapshot>,
     last_status_ms: u64,
     status_dirty: bool,
+    status_failed: bool,
     reads: document_reads::Reads,
     pending_cmd_calls: BTreeMap<(u64, u64), PendingCallMeta>,
     pending_conf_calls: BTreeMap<(u64, u64), PendingCallMeta>,
@@ -102,31 +94,47 @@ struct GroupRuntime {
 }
 
 impl GroupRuntime {
-    fn status_header(&self) -> StatusHeader {
-        StatusHeader {
-            role: self.raft.role(),
-            term: self.raft.current_term(),
-            leader_did: self.raft.leader_did().map(str::to_owned),
-            voters: self.raft.conf().voters.clone(),
-            learners: self.raft.conf().learners.clone(),
-        }
-    }
-
     fn maybe_project_status<H>(&mut self, host: &mut H, now_ms: u64, force: bool)
     where
         H: HostClient,
     {
-        let header = self.status_header();
-        let structural_change = self.last_status_header.as_ref() != Some(&header);
-        let heartbeat_due = now_ms.saturating_sub(self.last_status_ms) >= STATUS_HEARTBEAT_MS;
-        if force || structural_change || heartbeat_due {
-            let status = self.status_snapshot();
-            project_group_status(host, &status, &mut self.view_cache);
-            self.last_status_header = Some(header);
-            self.last_status_ms = now_ms;
-            self.status_dirty = false;
+        let previous = self.last_status.as_ref();
+        // A failed durable write can leave the core ahead of disk. Freeze
+        // the published indexes and mark the group halted in that case.
+        let status = if self.halted {
+            let Some(old) = previous else { return };
+            GroupStatusSnapshot { halted: true, ..old.clone() }
         } else {
-            self.status_dirty = true;
+            self.status_snapshot()
+        };
+        if !self.status_failed && previous == Some(&status) {
+            self.status_dirty = false;
+            return;
+        }
+        let urgent = previous.is_some_and(|old| {
+            old.role != status.role
+                || old.term != status.term
+                || old.leader_did != status.leader_did
+                || status.membership_changed(old)
+                || old.quorum_losses != status.quorum_losses
+                || old.halted != status.halted
+        });
+        self.status_dirty = true;
+        let due = now_ms.saturating_sub(self.last_status_ms) >= STATUS_INTERVAL_MS;
+        if force || due || (urgent && !self.status_failed) {
+            self.last_status_ms = now_ms;
+            self.status_failed = !project_group_status(host, &status, previous, &mut self.view_cache);
+            self.status_dirty = self.status_failed;
+            // Retain the durable boot baseline if even the first insert failed.
+            if !self.status_failed || previous.is_none() {
+                self.last_status = Some(status);
+            }
+        }
+    }
+
+    fn flush_status<H: HostClient>(&mut self, host: &mut H, now_ms: u64) {
+        if self.status_dirty && now_ms.saturating_sub(self.last_status_ms) >= STATUS_INTERVAL_MS {
+            self.maybe_project_status(host, now_ms, false);
         }
     }
 
@@ -140,6 +148,10 @@ impl GroupRuntime {
             last_log_index: self.raft.last_index(),
             commit_index: self.raft.commit_index(),
             applied_index: self.sm.last_applied(),
+            snapshot_index: self.raft.snapshot_index(),
+            quorum_losses: self.raft.quorum_losses(),
+            membership_pending: self.raft.has_pending_conf(),
+            halted: self.halted,
             voters: self.raft.conf().voters.clone(),
             learners: self.raft.conf().learners.clone(),
         }
@@ -204,9 +216,10 @@ impl GroupRuntime {
             last_stamped_tick,
             uncompacted_applied: 0,
             compactions_since_checkpoint: 0,
-            last_status_header: None,
+            last_status: None,
             last_status_ms: 0,
             status_dirty: false,
+            status_failed: false,
             reads: Default::default(),
             pending_cmd_calls: BTreeMap::new(),
             pending_conf_calls: BTreeMap::new(),
@@ -288,14 +301,16 @@ impl MultiRaftActor {
         for gid in group_ids {
             let actions = match self.groups.get_mut(&gid) {
                 Some(g) if !g.halted => g.raft.tick(),
-                _ => continue,
+                Some(g) => {
+                    g.flush_status(host, self.last_now_ms);
+                    continue;
+                }
+                None => continue,
             };
             self.execute_actions(host, &gid, actions);
             if let Some(g) = self.groups.get_mut(&gid) {
                 crate::store::retry_documents(host, &gid, g.sm.state(), &mut g.view_cache);
-                if g.status_dirty {
-                    g.maybe_project_status(host, self.last_now_ms, false);
-                }
+                g.flush_status(host, self.last_now_ms);
             }
         }
     }
@@ -1205,6 +1220,7 @@ impl MultiRaftActor {
         H: HostClient,
     {
         g.halted = true;
+        g.maybe_project_status(host, g.last_status_ms, true);
         g.finish_reads(host);
         for (_, meta) in std::mem::take(&mut g.pending_cmd_calls) {
             Self::reply_call_err(host, &meta.call_id, reason);

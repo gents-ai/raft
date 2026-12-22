@@ -88,12 +88,13 @@ fn document_receipts_and_sorted_pages_retain_deletes() {
 #[test]
 fn document_snapshot_catchup_and_cold_boot_rebuild_both_views() {
     let (mut c, l) = documents_cluster();
-    doc_call(
+    let tune = doc_call(
         &mut c,
         l,
         "tune",
-        json!({"op":"group_tune","snapshot_threshold_entries":6,"snapshot_chunk_bytes":256}),
+        json!({"op":"group_tune","snapshot_threshold_entries":16,"snapshot_chunk_bytes":256}),
     );
+    assert_eq!(tune["output"]["outcome"], "applied");
     let lagging = (l + 1) % 3;
     c.isolated.insert(lagging);
     let a = doc_call(&mut c, l, "create", put_host("a", 0));
@@ -107,8 +108,13 @@ fn document_snapshot_catchup_and_cold_boot_rebuild_both_views() {
         let id = format!("id/{i}");
         doc_call(&mut c, l, &id, put_host(&id, 0));
     }
+    c.drive(25);
+    let snapshot = status_row(&c, l)["snapshot_index"].as_u64().unwrap();
+    assert!(snapshot > 0);
+    assert_eq!(status_row(&c, lagging)["snapshot_index"], 0);
     c.isolated.remove(&lagging);
     c.drive(80);
+    assert_eq!(status_row(&c, lagging)["snapshot_index"], snapshot);
     c.hosts[lagging].docs.clear();
     c.actors[lagging] = MultiRaftActor::boot(&mut c.hosts[lagging]).unwrap();
     c.drive(50);

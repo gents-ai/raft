@@ -67,11 +67,7 @@
       "actor": {
         "local_kv": true,
         "p2p_protocols": ["raft/rpc/2"],
-        "watch_collections": [
-          "RaftPeer",
-          "RaftGroupStatus",
-          "RaftGroupConfig"
-        ],
+        "watch_collections": ["RaftPeer"],
         "accept_calls": true,
         "tick_ms": 50
       },

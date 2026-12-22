@@ -117,6 +117,7 @@ pub struct LoadedGroup {
     pub entries: Vec<RaftEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupStatusSnapshot {
     pub group_id: String,
     pub self_did: String,
@@ -126,8 +127,20 @@ pub struct GroupStatusSnapshot {
     pub last_log_index: u64,
     pub commit_index: u64,
     pub applied_index: u64,
+    pub snapshot_index: u64,
+    pub quorum_losses: u64,
+    pub membership_pending: bool,
+    pub halted: bool,
     pub voters: Vec<String>,
     pub learners: Vec<String>,
+}
+
+impl GroupStatusSnapshot {
+    pub fn membership_changed(&self, old: &Self) -> bool {
+        self.voters != old.voters
+            || self.learners != old.learners
+            || self.membership_pending != old.membership_pending
+    }
 }
 
 fn encoded_group_id(group_id: &str) -> String {
@@ -349,12 +362,13 @@ fn upsert_group_singleton<H>(
     group_id: &str,
     mut fields: Map<String, Value>,
     cached_id: &mut Option<String>,
-) where
+) -> bool
+where
     H: HostClient,
 {
     if let Some(doc_id) = cached_id.as_deref() {
         if host.doc_update(collection, doc_id, fields.clone()).is_ok() {
-            return;
+            return true;
         }
         *cached_id = None;
     }
@@ -364,24 +378,50 @@ fn upsert_group_singleton<H>(
         Some(json!({ "group_id": { "_eq": group_id } })),
         Some(4),
     ) else {
-        return;
+        return false;
     };
     if let Some(doc_id) = rows.first().and_then(|r| r.get("_docID")).and_then(Value::as_str) {
-        let _ = host.doc_update(collection, doc_id, fields);
+        if host.doc_update(collection, doc_id, fields).is_err() {
+            return false;
+        }
         *cached_id = Some(doc_id.to_owned());
     } else {
         fields.insert("group_id".into(), json!(group_id));
-        if let Ok(Some(doc_id)) = host.doc_create(collection, fields) {
-            *cached_id = Some(doc_id);
-        }
+        let Ok(id) = host.doc_create(collection, fields) else {
+            return false;
+        };
+        *cached_id = id;
     }
+    true
 }
 
-pub fn project_group_status<H>(host: &mut H, st: &GroupStatusSnapshot, cache: &mut ViewDocCache)
+pub fn project_group_status<H>(
+    host: &mut H,
+    st: &GroupStatusSnapshot,
+    previous: Option<&GroupStatusSnapshot>,
+    cache: &mut ViewDocCache,
+) -> bool
 where
     H: HostClient,
 {
-    let mut fields = Map::new();
+    // Flags describe the delta from the last successful publication. A boot
+    // snapshot establishes a baseline even when the local WAL is replayed.
+    let old = previous.unwrap_or(st);
+    let mut fields = Map::from_iter([
+        ("snapshot_index".into(), json!(gql_i64(st.snapshot_index))),
+        ("quorum_losses".into(), json!(gql_i64(st.quorum_losses))),
+        ("membership_pending".into(), json!(st.membership_pending)),
+        ("halted".into(), json!(st.halted)),
+        ("role_changed".into(), json!(old.role != st.role)),
+        ("term_changed".into(), json!(old.term != st.term)),
+        ("leader_changed".into(), json!(old.leader_did != st.leader_did)),
+        ("membership_changed".into(), json!(st.membership_changed(old))),
+        ("quorum_lost".into(), json!(old.quorum_losses < st.quorum_losses)),
+        ("log_changed".into(), json!(old.last_log_index != st.last_log_index)),
+        ("commit_advanced".into(), json!(old.commit_index < st.commit_index)),
+        ("applied_advanced".into(), json!(old.applied_index < st.applied_index)),
+        ("snapshot_advanced".into(), json!(old.snapshot_index < st.snapshot_index)),
+    ]);
     fields.insert("self_did".into(), json!(st.self_did));
     fields.insert("role".into(), json!(role_str(st.role)));
     fields.insert("term".into(), json!(gql_i64(st.term)));
@@ -403,7 +443,7 @@ where
         &st.group_id,
         fields,
         &mut cache.status_doc_id,
-    );
+    )
 }
 
 pub fn project_group_config<H>(

@@ -14,6 +14,19 @@ type RaftGroupStatus {
   last_log_index: Int
   commit_index: Int
   applied_index: Int
+  snapshot_index: Int
+  quorum_losses: Int
+  membership_pending: Boolean
+  halted: Boolean
+  role_changed: Boolean
+  term_changed: Boolean
+  leader_changed: Boolean
+  membership_changed: Boolean
+  quorum_lost: Boolean
+  log_changed: Boolean
+  commit_advanced: Boolean
+  applied_advanced: Boolean
+  snapshot_advanced: Boolean
   voters_json: String
   learners_json: String
 }

@@ -118,3 +118,48 @@ An exact retry returns the retained receipt without republishing the document.
 Views can coalesce updates during catch-up or repeat a version on recovery.
 Use the highest observed version as a lower bound and re-read through the
 leader for decisions. Direct edits to a view can also produce Defra events.
+
+### Watching consensus
+
+Each replica updates one local `RaftGroupStatus` row per group. Use the same
+Defra subscription API to monitor consensus even while writes cannot commit.
+For example, subscribe to a local leader stepping down on failed CheckQuorum.
+
+```graphql
+subscription {
+  RaftGroupStatus(filter: {
+    group_id: {_eq: "directory"}, quorum_lost: {_eq: true}
+  }) {
+    self_did term role leader_did quorum_losses
+    last_log_index commit_index applied_index snapshot_index
+  }
+}
+```
+
+Remove the `quorum_lost` filter to watch all progress. Several fields can
+change together. Flags compare consecutive published samples at one replica.
+
+| Filter | Meaning |
+| --- | --- |
+| `role_changed`, `term_changed`, `leader_changed` | Local election state changed. An empty leader DID means the replica knows no leader. |
+| `quorum_lost` | The local leader failed CheckQuorum. `quorum_losses` counts these stepdowns since actor startup. |
+| `membership_changed` | Voters, learners or `membership_pending` changed. Pending membership can roll back. |
+| `log_changed` | The log tail index changed. It can decrease during conflict repair. |
+| `commit_advanced`, `applied_advanced`, `snapshot_advanced` | The corresponding index increased. |
+| `halted` | The local group stopped. Treat its frozen role and indexes as historical. |
+
+The actor publishes election, membership and halt changes promptly. It
+coalesces ordinary progress over one second and skips unchanged samples.
+A failed projection retries on ticks. Snapshots establish a baseline on
+startup or reconnect. A flag in a queried row describes the last update
+and may still be true long after it happened. Avoid replaying it as a fresh
+incident. There is no ordering guarantee between status and document streams.
+A leader observation alone cannot establish a quorum for a new decision.
+
+A Gents WASM actor can declare `"watch_collections": ["RaftGroupStatus"]`
+under `actor` and include the collection in `data.collections` with query
+access. RC8 requires the consumer pack to declare the matching SDL too.
+On `CollectionChanged`, query the current row for the group and reconcile
+against the last sample. The wake-up carries a collection name. Changes can
+coalesce or be missed, so refresh on startup and periodically. For a quorum
+alert, track the counter per replica and account for resets on restart.

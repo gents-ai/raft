@@ -237,7 +237,8 @@ fn handle(input: &Value) -> Result<Value, Value> {
                 64,
                 &[
                     "group_id", "self_did", "role", "term", "leader_did",
-                    "last_log_index", "commit_index", "applied_index", "voters_json", "learners_json",
+                    "last_log_index", "commit_index", "applied_index", "snapshot_index",
+                    "quorum_losses", "membership_pending", "halted", "voters_json", "learners_json",
                 ],
                 |rows| {
                     let best = rows
