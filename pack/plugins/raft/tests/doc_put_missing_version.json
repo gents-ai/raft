@@ -1,0 +1,7 @@
+{
+  "input": {
+    "argv": ["doc", "put", "fleet", "Hosts", "mini-1"],
+    "options": {"request_id": "put-1", "body": {"hostname": "mini-1", "cores": 12, "active": true, "roles": ["watch", "ci"]}}
+  },
+  "expect": {"error": "expected_version must be a non-negative integer", "next_call": {"argv": ["help"]}}
+}

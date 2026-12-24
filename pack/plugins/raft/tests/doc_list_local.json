@@ -1,0 +1,18 @@
+{
+  "input": {
+    "argv": ["doc", "list", "fleet", "Hosts"],
+    "options": {"consistency": "local", "after": "a", "limit": 5}
+  },
+  "expect": {
+    "actor_calls": {
+      "requests": [{
+        "id": "c1",
+        "actor": "raft_actor",
+        "payload": {
+          "group_id": "fleet",
+          "command": {"op": "doc_list", "collection": "Hosts", "after": "a", "limit": 5, "consistency": "local"}
+        }
+      }]
+    }
+  }
+}

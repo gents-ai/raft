@@ -34,7 +34,7 @@ actor-build:
 		mkdir -p "$$STAGE/source" "$$STAGE/precompiled/wasm32-wasip1" && \
 		cp crates/raft-actor/source/*.rs "$$STAGE/source/" && \
 		cp crates/raft-actor/target/wasm32-wasip1/release/raft_actor.wasm "$$STAGE/precompiled/wasm32-wasip1/main.wasm" && \
-		(cd "$$STAGE" && COPYFILE_DISABLE=1 tar -cf - afb.toml manifold.json precompiled/wasm32-wasip1/main.wasm source/main.rs source/host.rs source/store.rs source/groups.rs) | zstd -q -f -o pack/plugins/raft_actor.afb && \
+		(cd "$$STAGE" && COPYFILE_DISABLE=1 tar -cf - afb.toml manifold.json precompiled/wasm32-wasip1/main.wasm source/*.rs) | zstd -q -f -o pack/plugins/raft_actor.afb && \
 		rm -rf "$$STAGE"
 
 test:

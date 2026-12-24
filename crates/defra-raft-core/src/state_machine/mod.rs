@@ -3,9 +3,15 @@
 //! deduplication receipts, linearizable KV/CAS, fenced leases, durable task
 //! queues, replicated Raft group tuning, swarm barriers, and quorum votes.
 
+pub mod documents;
 pub mod transitions;
 
-use std::collections::BTreeMap;
+pub use documents::{
+    document_guard, valid_collection_name, valid_document_id, Collection, Document, DocumentBody,
+    DocumentOutcome, DocumentSchema, DocumentValue,
+};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 use serde::de::DeserializeOwned;
@@ -188,6 +194,12 @@ pub struct CoordState {
     #[serde(default)]
     pub tuning: GroupTuning,
     pub kv: Vec<KvEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collections: BTreeMap<String, Collection>,
+    /// Poison unresolved names across checkpoint merges so old creates
+    /// cannot bring back a deleted document by recreating its collection.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub collection_conflicts: BTreeSet<String>,
     pub leases: Vec<LeaseEntry>,
     pub barriers: Vec<BarrierEntry>,
     pub votes: Vec<VoteProposal>,
@@ -245,6 +257,9 @@ pub struct ReplicatedCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CoordCommand {
+    CollectionCreate { collection: String, schema: DocumentSchema },
+    DocPut { collection: String, id: String, body: DocumentBody, expected_version: u64 },
+    DocDelete { collection: String, id: String, expected_version: u64 },
     KvPut { key: String, value: String },
     KvCas { key: String, value: String, expected_version: u64 },
     KvDelete { key: String, expected_version: Option<u64> },
@@ -311,6 +326,7 @@ impl CoordCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CoordOutput {
+    Document { outcome: DocumentOutcome, version: Option<u64> },
     AlreadyApplied { last_applied_index: u64 },
     UnauthorizedPrincipal { expected: String, claimed: String },
     RequestIdConflict { request_id: String },
@@ -592,6 +608,15 @@ impl StateMachine for CoordinationStateMachine {
         }
 
         match command {
+            CoordCommand::CollectionCreate { collection, schema } => {
+                documents::create_collection(&mut self.state, index, collection, schema)
+            }
+            CoordCommand::DocPut { collection, id, body, expected_version } => {
+                documents::write_document(&mut self.state, index, collection, id, Some(body), expected_version)
+            }
+            CoordCommand::DocDelete { collection, id, expected_version } => {
+                documents::write_document(&mut self.state, index, collection, id, None, expected_version)
+            }
             CoordCommand::KvPut { key, value } => {
                 self.state.last_applied_index = index;
                 self.state.kv.retain(|e| e.key != key);

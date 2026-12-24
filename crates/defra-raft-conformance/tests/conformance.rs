@@ -353,6 +353,13 @@ fn raft_core_next_index_conflict_conforms_to_lean() {
 }
 
 #[test]
+fn document_guard_conforms_to_lean() {
+    families::coordination_sm_document_guard_family::replay::<defra_raft_core::DocumentOutcome>(|i| {
+        defra_raft_core::document_guard(i.current, i.live, i.expected, i.deleting)
+    });
+}
+
+#[test]
 fn coordination_kv_cas_conforms_to_lean() {
     families::coordination_sm_kv_cas_family::replay::<KvCasOutcome, TaskStatus>(|i| {
         let mut s: CoordState = recode(&i.state);

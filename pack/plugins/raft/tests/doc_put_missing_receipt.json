@@ -1,0 +1,10 @@
+{
+  "input": {
+    "argv": ["doc", "put", "fleet", "Hosts", "mini-1"],
+    "options": {"request_id": "put-1", "expected_version": 0, "body": {"hostname": "mini-1", "cores": 12, "active": true, "roles": ["watch", "ci"]}},
+    "actor_results": {
+      "c1": {"ok": true}
+    }
+  },
+  "expect": {"error": "missing raft_actor reply payload"}
+}

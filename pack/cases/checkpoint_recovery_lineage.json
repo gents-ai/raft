@@ -5,7 +5,7 @@
   "stages": [
     {
       "stage_id": "tune_and_checkpoint",
-      "prompt": "Using the raft tool, create group `eval-ops` (`req-create-ops`), tune `heartbeat_interval_ticks` to 2 and `snapshot_threshold_entries` to 64 (`req-tune-1`), anchor a DAG checkpoint (`req-cp-1`), and inspect recovery lineage.",
+      "prompt": "Using the raft tool with the local node DID as the only explicit voter, create group `eval-ops` (`req-create-ops`), tune `heartbeat_interval_ticks` to 2 and `snapshot_threshold_entries` to 64 (`req-tune-1`), anchor a DAG checkpoint (`req-cp-1`), and inspect recovery lineage.",
       "deadline_secs": 120,
       "settle": true,
       "capture": [

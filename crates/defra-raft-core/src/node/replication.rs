@@ -16,6 +16,12 @@ use super::{
 };
 
 impl RaftNode {
+    /// Stop waiting when the embedding actor abandons a read. Callers must
+    /// allocate distinct IDs for all outstanding reads on a node.
+    pub fn cancel_read_index(&mut self, request_id: u64) {
+        self.pending_reads.retain(|r| r.request_id != request_id);
+    }
+
     /// Initiate a linearizable `ReadIndex` confirmation round (Ongaro §6.4).
     pub fn request_read_index(&mut self, request_id: u64) -> Result<Vec<RaftAction>, ProposeError> {
         self.require_leader()?;

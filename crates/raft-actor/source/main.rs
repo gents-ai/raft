@@ -73,9 +73,15 @@ mod tests {
     use serde_json::{json, Map, Value};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+    include!("../document_tests.rs");
+    include!("../status_tests.rs");
     include!("../shared_compute.rs");
 
     struct SimNode {
+        now_ms: u64,
+        fail_documents: bool,
+        fail_status: bool,
+        fail_wal: bool,
         did: String,
         addr: String,
         kv: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -96,6 +102,10 @@ mod tests {
     impl SimNode {
         fn new(did: &str, addr: &str) -> Self {
             Self {
+                now_ms: 0,
+                fail_documents: false,
+                fail_status: false,
+                fail_wal: false,
                 did: did.to_owned(),
                 addr: addr.to_owned(),
                 kv: BTreeMap::new(),
@@ -132,8 +142,18 @@ mod tests {
     }
 
     impl HostClient for SimNode {
+        fn monotonic_ms(&self) -> u64 { self.now_ms }
+
         fn raw_call(&mut self, req: &Value) -> Result<Value, String> {
             let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+            if self.fail_wal && op == "kv_batch" {
+                return Err("WAL unavailable".into());
+            }
+            if (self.fail_documents && req["collection"] == "RaftDocumentView")
+                || (self.fail_status && req["collection"] == "RaftGroupStatus")
+            {
+                return Err("projection unavailable".into());
+            }
             match op {
                 "node_info" => Ok(json!({
                     "ok": true,
@@ -380,6 +400,7 @@ mod tests {
                 self.step += 1;
                 let now_ms = self.step * Self::STEP_MS;
                 for i in 0..self.hosts.len() {
+                    self.hosts[i].now_ms = now_ms;
                     self.actors[i].on_tick(&mut self.hosts[i], now_ms);
                 }
                 for src in 0..self.hosts.len() {
@@ -613,7 +634,7 @@ mod tests {
         c.create_group("chaos");
         let first_leader = c.wait_leader("chaos");
 
-        // Lower snapshot_threshold_entries to 6 via replicated GroupTune so compaction + InstallSnapshot fire!
+        // Lower snapshot_threshold_entries to 16 via replicated GroupTune so compaction + InstallSnapshot fire!
         let tune_id = c.submit_cmd(
             first_leader,
             "chaos",
@@ -621,12 +642,14 @@ mod tests {
             "did:key:op",
             json!({
                 "op": "group_tune",
-                "snapshot_threshold_entries": 6,
+                "snapshot_threshold_entries": 16,
                 "snapshot_chunk_bytes": 256
             }),
         );
         c.drive(20);
         assert_eq!(c.call_ok(first_leader, &tune_id)["status"], "committed");
+        assert_eq!(c.call_ok(first_leader, &tune_id)["output"]["outcome"], "applied");
+        assert_eq!(c.call_ok(first_leader, &tune_id)["output"]["tuning"]["snapshot_threshold_entries"], 16);
 
         // Isolate follower 2 while writing 25 KV entries so the leader compacts past its log.
         let lagging = (0..3).find(|&i| i != first_leader).unwrap();
@@ -643,6 +666,9 @@ mod tests {
             c.drive(12);
             assert_eq!(c.call_ok(leader, &id)["status"], "committed");
         }
+
+        c.drive(25);
+        assert!(status_row(&c, first_leader)["snapshot_index"].as_u64().unwrap() > 0);
 
         // Crash and reboot the leader from its Regolith KV WAL (`kv_batch` persisted state)!
         let pre_crash_leader = c.wait_leader("chaos");
@@ -776,20 +802,14 @@ mod tests {
             "did:key:op",
             json!({
                 "op": "group_tune",
-                "tuning": {
-                    "tick_ms": 50,
-                    "election_timeout_min_ticks": 6,
-                    "election_timeout_max_ticks": 12,
-                    "heartbeat_interval_ticks": 2,
-                    "snapshot_threshold_entries": 16,
-                    "max_entries_per_append": 32,
-                    "max_append_bytes": 65536,
-                    "snapshot_chunk_bytes": 512
-                }
+                "snapshot_threshold_entries": 16,
+                "snapshot_chunk_bytes": 512
             }),
         );
         c.drive(10);
         assert_eq!(c.call_ok(leader, &tune_id)["status"], "committed");
+        assert_eq!(c.call_ok(leader, &tune_id)["output"]["outcome"], "applied");
+        assert_eq!(c.call_ok(leader, &tune_id)["output"]["tuning"]["snapshot_threshold_entries"], 16);
 
         // Commit 10 KV entries (below compaction threshold 16).
         for k in 0..10u64 {
