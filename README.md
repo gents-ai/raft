@@ -61,5 +61,8 @@ uses the revision in `.github/gents-cli-revision` and caches the CLI by
 revision and runner architecture. To qualify a new Gents branch, dispatch
 the workflow with `gents_ref`. After it passes, update the checked-in
 revision to the SHA printed by the resolve job. A run on `main` with the new
-pin seeds the cache for subsequent PRs. Release publication uses the
-checked-in revision and requires both proof and pack installation checks.
+pin seeds the cache for subsequent PRs. A merge to `main` builds and tests
+but does not publish. To publish the pinned build, push a `v*` release tag
+or explicitly select `publish_pack` in a manual run on `main` with `gents_ref`
+empty. A branch override is always qualification-only. Publication requires
+both proof and pack installation checks.
