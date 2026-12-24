@@ -204,13 +204,11 @@ jobs:
     name: Publish gents/raft to registry
     needs: [verify, pack]
     if: >-
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
        inputs.publish_pack && !inputs.gents_ref)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -237,12 +235,14 @@ jobs:
             exit 1
           fi
           if [[ -z "$GENTS_REGISTRY_TOKEN" ]]; then
-            echo "::notice::GENTS_REGISTRY_TOKEN is not configured; built and verified gents/raft@$version without publishing."
-            exit 0
+            echo "::error::Publishing requires GENTS_REGISTRY_TOKEN." >&2
+            exit 1
           fi
           status="$(curl -sS -o /dev/null -w '%{http_code}' "$REGISTRY/api/v1/packs/gents/raft/$version")"
           case "$status" in
-            200) echo "gents/raft@$version is already published; bump pack/manifest.json version to publish a new release." ;;
+            200)
+              echo "::error::gents/raft@$version already exists; refusing to release a rebuilt archive." >&2
+              exit 1 ;;
             404)
               gents-bin/gents config pack publish dist/gents.raft.pack --registry "$REGISTRY"
               echo "::notice::Published gents/raft@$version to $REGISTRY." ;;
@@ -251,8 +251,21 @@ jobs:
               exit 1 ;;
           esac
 
-      - name: Attach pack to GitHub release on v* tags
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Attach the published pack to a new GitHub release
+    needs: publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pack-raft-Linux
+          path: dist
+
+      - name: Create release without replacing existing assets
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -261,10 +274,7 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           cd dist
           sha256sum -c SHA256SUMS.txt
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" \
-              --verify-tag \
-              --title "$tag" \
-              --notes "Prebuilt gents/raft pack archive and SHA256SUMS."
-          fi
-          gh release upload "$tag" gents.raft.pack SHA256SUMS.txt --clobber
+          gh release create "$tag" gents.raft.pack SHA256SUMS.txt \
+            --verify-tag \
+            --title "$tag" \
+            --notes "Prebuilt gents/raft pack archive and SHA256SUMS."
