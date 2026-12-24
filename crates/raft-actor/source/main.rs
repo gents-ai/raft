@@ -73,11 +73,15 @@ mod tests {
     use serde_json::{json, Map, Value};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+    include!("../task_tests.rs");
     include!("../document_tests.rs");
     include!("../status_tests.rs");
 
     struct SimNode {
         now_ms: u64,
+        fail_tasks: bool,
+        fail_task_lookup: bool,
+        task_writes: usize,
         fail_documents: bool,
         fail_status: bool,
         fail_wal: bool,
@@ -102,6 +106,9 @@ mod tests {
         fn new(did: &str, addr: &str) -> Self {
             Self {
                 now_ms: 0,
+                fail_tasks: false,
+                fail_task_lookup: false,
+                task_writes: 0,
                 fail_documents: false,
                 fail_status: false,
                 fail_wal: false,
@@ -219,6 +226,10 @@ mod tests {
                     self.doc_queries += 1;
                     let col = req["collection"].as_str().unwrap();
                     let filter = req.get("filter").and_then(Value::as_object);
+                    if self.fail_task_lookup && col == "RaftTaskView" && filter.is_some_and(|f| f.contains_key("task_id")) {
+                        return Err("task lookup unavailable".into());
+                    }
+                    let limit = req["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
                     let rows: Vec<Value> = self
                         .docs
                         .get(col)
@@ -231,6 +242,7 @@ mod tests {
                                     .is_none_or(|expected| row.get(k) == Some(expected))
                             }),
                         })
+                        .take(limit)
                         .cloned()
                         .map(Value::Object)
                         .collect();
@@ -239,6 +251,12 @@ mod tests {
                 "doc_mutate" => {
                     self.doc_mutates += 1;
                     let col = req["collection"].as_str().unwrap();
+                    if col == "RaftTaskView" {
+                        self.task_writes += 1;
+                        if self.fail_tasks {
+                            return Err("task projection unavailable".into());
+                        }
+                    }
                     let action = req["action"].as_str().unwrap();
                     let fields = req["fields"].as_object().cloned().unwrap_or_default();
                     match action {
@@ -498,6 +516,85 @@ mod tests {
         let rebooted = MultiRaftActor::boot(&mut c.hosts[0]).expect("reboot node 0");
         assert!(rebooted.min_tick_ms() >= 10);
         assert!(c.hosts[0].docs.contains_key("RaftGroupStatus"));
+    }
+
+    #[test]
+    fn failed_task_creates_repair_one_per_tick_and_cancel_on_newer_success() {
+        let mut c = SimCluster::new(3);
+        c.create_group("jobs");
+        let l = c.wait_leader("jobs");
+        let worker = "did:key:worker";
+        c.hosts[l].fail_tasks = true;
+        for id in ["a", "b", "c"] {
+            c.submit_cmd(l, "jobs", id, worker,
+                json!({"op":"task_enqueue", "queue":id, "task_id":id, "payload":"abc"}));
+        }
+        c.drive(8);
+        assert_eq!(c.hosts[l].task_writes, 3);
+        c.hosts[l].fail_tasks = false;
+        let claim = c.submit_cmd(l, "jobs", "take", worker,
+            json!({"op":"task_claim", "queue":"b", "worker_did":"", "ttl_ticks":30000}));
+        c.drive(8);
+        assert_eq!(c.call_ok(l, &claim)["output"]["task_id"], "b");
+        assert_eq!(c.hosts[l].task_writes, 4);
+        for _ in 0..60 {
+            let before = c.hosts[l].task_writes;
+            c.drive(1);
+            assert!(c.hosts[l].task_writes <= before + 1);
+        }
+        assert_eq!(c.hosts[l].task_writes, 6, "stale retry after successful claim");
+        let tasks = &c.hosts[l].docs["RaftTaskView"];
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks.iter().any(|t| t["task_id"] == "b" && t["status"] == "claimed"));
+    }
+
+    #[test]
+    fn task_view_recovers_without_reexecuting_or_rewriting_healthy_views() {
+        let mut c = SimCluster::new(3);
+        c.create_group("jobs");
+        let l = c.wait_leader("jobs");
+        let worker = "did:key:worker";
+        c.submit_cmd(l, "jobs", "enqueue", worker,
+            json!({"op":"task_enqueue", "queue":"q", "task_id":"job", "payload":"abc"}));
+        let claim = c.submit_cmd(l, "jobs", "take", worker,
+            json!({"op":"task_claim", "queue":"q", "worker_did":"", "ttl_ticks":30000}));
+        c.drive(10);
+        let token = c.call_ok(l, &claim)["output"]["fencing_token"].as_u64().unwrap();
+        let cmd = json!({"op":"task_ack", "task_id":"job", "worker_did":"",
+                         "fencing_token":token, "result":"done"});
+        c.submit_cmd(l, "jobs", "sibling", worker,
+            json!({"op":"task_enqueue", "queue":"other", "task_id":"healthy", "payload":"xyz"}));
+        c.drive(8);
+        let original = c.hosts[l].docs["RaftTaskView"][0]["_docID"].clone();
+        let sibling = c.hosts[l].docs["RaftTaskView"][1].clone();
+        assert_eq!(sibling["task_id"], "healthy");
+        c.hosts[l].fail_tasks = true;
+        let ack = c.submit_cmd(l, "jobs", "finish", worker, cmd.clone());
+        c.drive(10);
+        let receipt = c.call_ok(l, &ack).clone();
+        assert_eq!(receipt["output"]["outcome"], "acked");
+        assert_eq!(c.hosts[l].docs["RaftTaskView"][0]["status"], "claimed");
+        let writes = c.hosts[l].task_writes;
+        let retry = c.submit_cmd(l, "jobs", "finish", worker, cmd);
+        c.drive(6);
+        assert_eq!(c.call_ok(l, &retry), &receipt);
+        assert_eq!(c.hosts[l].task_writes, writes, "replay must not cause a write");
+        c.drive(40);
+        assert!(c.hosts[l].task_writes <= writes + 4, "retrying every tick");
+        c.hosts[l].fail_tasks = false;
+        let failed = c.hosts[l].task_writes;
+        c.drive(25);
+        assert_eq!(c.hosts[l].task_writes, failed + 1);
+        let tasks = &c.hosts[l].docs["RaftTaskView"];
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1], sibling);
+        assert_eq!(tasks[0]["_docID"], original);
+        assert_eq!(tasks[0]["status"], "completed");
+        assert_eq!(tasks[0]["result"], "done");
+        assert_eq!(tasks[0]["fencing_token"], token);
+        let settled = c.hosts[l].task_writes;
+        c.drive(60);
+        assert_eq!(c.hosts[l].task_writes, settled, "repair was not cleared");
     }
 
     #[test]
