@@ -1,0 +1,10 @@
+{
+  "input": {
+    "argv": ["doc", "list", "fleet", "Hosts"],
+    "options": {"after": "mini-1"},
+    "actor_results": {
+      "c1": {"ok": true, "payload": {"group_id": "fleet", "collection": "Hosts", "consistency": "quorum", "applied_index": 10, "read_index": 9, "documents": [], "next_after": null}}
+    }
+  },
+  "expect": {"group_id": "fleet", "collection": "Hosts", "consistency": "quorum", "applied_index": 10, "read_index": 9, "documents": [], "next_after": null}
+}

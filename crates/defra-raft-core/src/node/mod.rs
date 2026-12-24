@@ -290,6 +290,7 @@ pub struct RaftNode {
     pub(super) lead_transferee: Option<String>,
     pub(super) lead_transferee_elapsed: u64,
     pub(super) check_quorum_elapsed: u64,
+    quorum_losses: u64,
     pub(super) quorum_acked: BTreeSet<String>,
     pub(super) pending_reads: Vec<PendingRead>,
     pub(super) next_read_ctx: u64,
@@ -335,6 +336,7 @@ impl RaftNode {
             lead_transferee: None,
             lead_transferee_elapsed: 0,
             check_quorum_elapsed: 0,
+            quorum_losses: 0,
             quorum_acked: BTreeSet::new(),
             pending_reads: Vec::new(),
             next_read_ctx: 1,
@@ -352,6 +354,8 @@ impl RaftNode {
     pub fn voted_for(&self) -> Option<&str> { self.hard_state.voted_for.as_deref() }
     pub fn leader_did(&self) -> Option<&str> { self.leader_did.as_deref() }
     pub fn leader_fresh(&self) -> bool { self.leader_fresh }
+    /// Local CheckQuorum stepdowns since startup. Diagnostic only.
+    pub fn quorum_losses(&self) -> u64 { self.quorum_losses }
     pub fn commit_index(&self) -> u64 { self.commit_index }
     pub fn conf(&self) -> &ConfState { &self.conf }
     pub fn snapshot_index(&self) -> u64 { self.snapshot_meta.index }
@@ -565,6 +569,7 @@ impl RaftNode {
                     let acked = self.conf.voters.iter().filter(|v| self.quorum_acked.contains(*v)).count();
                     self.quorum_acked.clear();
                     if !is_quorum(acked, self.conf.voters.len()) {
+                        self.quorum_losses = self.quorum_losses.saturating_add(1);
                         self.step_down_current(&mut actions);
                         return actions;
                     }

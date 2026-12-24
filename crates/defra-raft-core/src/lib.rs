@@ -29,6 +29,8 @@ pub use recovery::{
     KvConflict, LineageKind, LineageReport, ReconcileResult, TaskConflict,
 };
 pub use state_machine::{
+    document_guard, valid_collection_name, valid_document_id, Collection, Document, DocumentBody,
+    DocumentOutcome, DocumentSchema, DocumentValue,
     advance_clock, apply_barrier_arrive, apply_group_tune, apply_kv_cas, apply_lock_acquire,
     apply_lock_release, apply_lock_renew, apply_task_ack, apply_task_claim, apply_task_enqueue,
     apply_task_fail, apply_task_heartbeat, apply_task_nack, next_token, validate_group_tuning,

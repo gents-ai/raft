@@ -1,0 +1,10 @@
+{
+  "input": {
+    "argv": ["doc", "delete", "fleet", "Hosts", "mini-1"],
+    "options": {"request_id": "del-1", "expected_version": 7},
+    "actor_results": {
+      "c1": {"ok": true, "payload": {"group_id": "fleet", "request_id": "del-1", "status": "committed", "index": 8, "output": {"kind": "document", "outcome": "applied", "version": 8}}}
+    }
+  },
+  "expect": {"group_id": "fleet", "request_id": "del-1", "status": "committed", "index": 8, "output": {"kind": "document", "outcome": "applied", "version": 8}}
+}

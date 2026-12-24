@@ -1,0 +1,7 @@
+{
+  "input": {
+    "argv": ["doc", "delete", "fleet", "Hosts", "mini-1"],
+    "options": {"request_id": "del-1", "expected_version": 0}
+  },
+  "expect": {"error": "delete requires a positive expected_version", "next_call": {"argv": ["help"]}}
+}

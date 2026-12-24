@@ -1,0 +1,10 @@
+{
+  "input": {
+    "argv": ["doc", "put", "fleet", "Hosts", "mini-1"],
+    "options": {"request_id": "put-1", "expected_version": 0, "body": {"hostname": "mini-1", "cores": 12, "active": true, "roles": ["watch", "ci"]}},
+    "actor_results": {
+      "c1": {"ok": true, "payload": {"group_id": "fleet", "request_id": "put-1", "status": "committed", "index": 7, "output": {"kind": "request_id_conflict", "request_id": "put-1"}}}
+    }
+  },
+  "expect": {"group_id": "fleet", "request_id": "put-1", "status": "committed", "index": 7, "output": {"kind": "request_id_conflict", "request_id": "put-1"}}
+}

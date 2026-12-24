@@ -1,0 +1,10 @@
+{
+  "input": {
+    "argv": ["doc", "get", "fleet", "Hosts", "mini-1"],
+    "options": {},
+    "actor_results": {
+      "c1": {"ok": true, "payload": {"group_id": "fleet", "collection": "Hosts", "consistency": "quorum", "applied_index": 10, "read_index": 9, "document": {"id": "mini-1", "body": null, "version": 8, "deleted": true}}}
+    }
+  },
+  "expect": {"group_id": "fleet", "collection": "Hosts", "consistency": "quorum", "applied_index": 10, "read_index": 9, "document": {"id": "mini-1", "body": null, "version": 8, "deleted": true}}
+}

@@ -5,7 +5,7 @@
   "stages": [
     {
       "stage_id": "create_cluster",
-      "prompt": "Using the raft tool, create a Raft group named `eval-kv` with request_id `req-create-kv` and verify its cluster status.",
+      "prompt": "Using the raft tool with the local node DID as the only explicit voter, create a Raft group named `eval-kv` with request_id `req-create-kv` and verify its cluster status.",
       "deadline_secs": 120,
       "settle": true,
       "capture": [
