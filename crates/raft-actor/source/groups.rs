@@ -309,7 +309,9 @@ impl MultiRaftActor {
             };
             self.execute_actions(host, &gid, actions);
             if let Some(g) = self.groups.get_mut(&gid) {
-                crate::store::retry_documents(host, &gid, g.sm.state(), &mut g.view_cache);
+                if !g.halted {
+                    crate::store::retry_views(host, &gid, g.sm.state(), &mut g.view_cache);
+                }
                 g.flush_status(host, self.last_now_ms);
             }
         }

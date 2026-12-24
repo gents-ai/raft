@@ -23,6 +23,10 @@ pub fn cbor_decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 pub struct ViewDocCache {
     // Time and prune policy of a deferred document reconciliation.
     retry_documents: Option<(u64, bool)>,
+    // One pending repair per failed live task. Index by deadline for fair,
+    // bounded tick work and by ID to cancel on a successful newer write.
+    task_repairs: BTreeSet<(u64, String)>,
+    task_deadlines: BTreeMap<String, u64>,
     pub status_doc_id: Option<String>,
     pub config_doc_id: Option<String>,
     pub collection_doc_ids: BTreeMap<String, String>,
@@ -693,9 +697,40 @@ where
     true
 }
 
-pub fn retry_documents<H: HostClient>(
+fn project_task<H: HostClient>(
+    host: &mut H, group_id: &str, state: &CoordState, cache: &mut ViewDocCache, id: &str,
+) {
+    let task = state.tasks.iter().find(|t| t.task_id == id);
+    let ok = upsert_single_view(
+        host,
+        ViewTarget { collection: "RaftTaskView", key_field: "task_id", group_id, key: id,
+                     applied_index: state.last_applied_index },
+        task,
+        task_fields,
+        &mut cache.task_doc_ids,
+    );
+    if let Some(old) = cache.task_deadlines.remove(id) {
+        cache.task_repairs.remove(&(old, id.to_owned()));
+    }
+    // Deletions remain best effort. Never retain a retry key beyond the task.
+    if !ok && task.is_some() {
+        let due = host.monotonic_ms().saturating_add(1_000);
+        cache.task_repairs.insert((due, id.to_owned()));
+        cache.task_deadlines.insert(id.to_owned(), due);
+    }
+}
+
+pub fn retry_views<H: HostClient>(
     host: &mut H, group_id: &str, state: &CoordState, cache: &mut ViewDocCache,
 ) {
+    // Retry at most one task per group per tick, always from applied state.
+    // Repairing a local view must not submit a command or change a receipt.
+    if let Some((due, id)) = cache.task_repairs.first() {
+        if *due <= host.monotonic_ms() {
+            let id = id.clone();
+            project_task(host, group_id, state, cache, &id);
+        }
+    }
     if let Some((deadline, prune)) = cache.retry_documents {
         if host.monotonic_ms() >= deadline {
             project_documents(host, group_id, state, cache, prune);
@@ -766,6 +801,9 @@ pub fn project_coord_state<H>(
         |l, _| lease_fields(l),
         &mut cache.lease_doc_ids,
     );
+    // A snapshot replaces the previous set of tasks and pending repairs.
+    cache.task_repairs.clear();
+    cache.task_deadlines.clear();
     reconcile_view(
         host,
         "RaftTaskView",
@@ -838,14 +876,7 @@ pub fn project_dirty_views<H>(
         );
     }
     for tid in &dirty.task_ids {
-        let item = state.tasks.iter().find(|t| t.task_id == *tid);
-        upsert_single_view(
-            host,
-            ViewTarget { collection: "RaftTaskView", key_field: "task_id", group_id, key: tid, applied_index },
-            item,
-            task_fields,
-            &mut cache.task_doc_ids,
-        );
+        project_task(host, group_id, state, cache, tid);
     }
 }
 
