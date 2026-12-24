@@ -33,6 +33,42 @@ to keep older replicas from silently discarding collections on snapshot restore.
 | `crates/raft-actor/` | Persistent `wasm32-wasip1` Multi-Raft background actor (`pack/plugins/raft_actor.afb`, sealed manifold) speaking Gents's `gents::host_call` seam |
 | `pack/cases/` | Native Gents `eval_definitions` sidecars (`cluster_kv_cas.json`, `fenced_lease_and_queue.json`, `checkpoint_recovery_lineage.json`) asserting committed documents and behavior |
 
+## Try a shared compute handoff
+
+Can a second worker finish a test when the sender goes away and the queue
+elects a new leader? From the repository root, run this with stable Rust.
+
+```sh
+cargo test --locked --manifest-path crates/raft-actor/Cargo.toml shared_compute -- --nocapture
+```
+
+The [demo](crates/raft-actor/shared_compute.rs) uses the native Raft actor
+with three in-memory voters, simulated transport and a simulated clock.
+Two local child processes run the same real Rust test. Cargo fetches the
+locked dependencies on the first run. No Gents installation is required.
+
+1. The sender enqueues a test name and binary digest. A claims it and
+   runs the test. A sends its result to the isolated leader, which cannot
+   commit it.
+2. The new leader respects A's claim through the last step before expiry.
+   A's acknowledgement at expiry fails even before B claims the task.
+3. B claims the task and runs the same test. Try A's late result, B with
+   A's token and A with B's token. Only B with its own token succeeds.
+4. Reconnect the old leader and force a second election. Retrying B's
+   acknowledgement with the same request ID returns the original commit
+   index and outcome. A new request ID gets `already_terminal`.
+
+Look for `All three replicas agree on B's result.` and one passing test.
+Both executions ran. The queue selected one result. A separate system
+publishing an artifact or performing a side effect must enforce the same
+decision at publication time.
+
+This is the optional shared board for a pool with an available majority.
+Helpers still decide capacity locally. A sender that owns placement can
+use the direct path independently. Source transfer, shared caches and
+real network transport are outside this test. The harness supplies caller
+identities and a shared simulated clock. It does not model clock skew.
+
 ## Usage (`script` JS API)
 
 ```js

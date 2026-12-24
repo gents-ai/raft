@@ -76,6 +76,7 @@ mod tests {
     include!("../task_tests.rs");
     include!("../document_tests.rs");
     include!("../status_tests.rs");
+    include!("../shared_compute.rs");
 
     struct SimNode {
         now_ms: u64,
@@ -346,6 +347,8 @@ mod tests {
     }
 
     impl SimCluster {
+        const STEP_MS: u64 = 50;
+
         fn new(n: usize) -> Self {
             let dids: Vec<String> = (1..=n).map(|i| format!("did:key:n{i}")).collect();
             let addrs: Vec<String> = (1..=n).map(|i| format!("addr-{i}")).collect();
@@ -413,7 +416,7 @@ mod tests {
         fn drive(&mut self, ticks: u64) {
             for _ in 0..ticks {
                 self.step += 1;
-                let now_ms = self.step * 50;
+                let now_ms = self.step * Self::STEP_MS;
                 for i in 0..self.hosts.len() {
                     self.hosts[i].now_ms = now_ms;
                     self.actors[i].on_tick(&mut self.hosts[i], now_ms);
