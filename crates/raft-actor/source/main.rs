@@ -73,12 +73,14 @@ mod tests {
     use serde_json::{json, Map, Value};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+    include!("../task_tests.rs");
     include!("../document_tests.rs");
     include!("../status_tests.rs");
 
     struct SimNode {
         now_ms: u64,
         fail_tasks: bool,
+        fail_task_lookup: bool,
         task_writes: usize,
         fail_documents: bool,
         fail_status: bool,
@@ -105,6 +107,7 @@ mod tests {
             Self {
                 now_ms: 0,
                 fail_tasks: false,
+                fail_task_lookup: false,
                 task_writes: 0,
                 fail_documents: false,
                 fail_status: false,
@@ -223,6 +226,10 @@ mod tests {
                     self.doc_queries += 1;
                     let col = req["collection"].as_str().unwrap();
                     let filter = req.get("filter").and_then(Value::as_object);
+                    if self.fail_task_lookup && col == "RaftTaskView" && filter.is_some_and(|f| f.contains_key("task_id")) {
+                        return Err("task lookup unavailable".into());
+                    }
+                    let limit = req["limit"].as_u64().map_or(usize::MAX, |n| n as usize);
                     let rows: Vec<Value> = self
                         .docs
                         .get(col)
@@ -235,6 +242,7 @@ mod tests {
                                     .is_none_or(|expected| row.get(k) == Some(expected))
                             }),
                         })
+                        .take(limit)
                         .cloned()
                         .map(Value::Object)
                         .collect();
@@ -554,7 +562,12 @@ mod tests {
         let token = c.call_ok(l, &claim)["output"]["fencing_token"].as_u64().unwrap();
         let cmd = json!({"op":"task_ack", "task_id":"job", "worker_did":"",
                          "fencing_token":token, "result":"done"});
+        c.submit_cmd(l, "jobs", "sibling", worker,
+            json!({"op":"task_enqueue", "queue":"other", "task_id":"healthy", "payload":"xyz"}));
+        c.drive(8);
         let original = c.hosts[l].docs["RaftTaskView"][0]["_docID"].clone();
+        let sibling = c.hosts[l].docs["RaftTaskView"][1].clone();
+        assert_eq!(sibling["task_id"], "healthy");
         c.hosts[l].fail_tasks = true;
         let ack = c.submit_cmd(l, "jobs", "finish", worker, cmd.clone());
         c.drive(10);
@@ -569,9 +582,12 @@ mod tests {
         c.drive(40);
         assert!(c.hosts[l].task_writes <= writes + 4, "retrying every tick");
         c.hosts[l].fail_tasks = false;
+        let failed = c.hosts[l].task_writes;
         c.drive(25);
+        assert_eq!(c.hosts[l].task_writes, failed + 1);
         let tasks = &c.hosts[l].docs["RaftTaskView"];
-        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1], sibling);
         assert_eq!(tasks[0]["_docID"], original);
         assert_eq!(tasks[0]["status"], "completed");
         assert_eq!(tasks[0]["result"], "done");

@@ -567,7 +567,7 @@ where
         let key = key_of(item);
         let mut ids = existing.remove(key).unwrap_or_default();
         if ids.is_empty() && truncated {
-            if let Ok(found) = host.doc_query(
+            let Ok(found) = host.doc_query(
                 collection,
                 &["_docID"],
                 Some(json!({
@@ -575,19 +575,25 @@ where
                     key_field: { "_eq": key }
                 })),
                 Some(4),
-            ) {
-                for row in found {
-                    if let Some(id) = row.get("_docID").and_then(Value::as_str) {
-                        ids.push(id.to_owned());
-                    }
+            ) else {
+                // A failed lookup is not evidence that the key is absent.
+                ok = false;
+                continue;
+            };
+            for row in found {
+                if let Some(id) = row.get("_docID").and_then(Value::as_str) {
+                    ids.push(id.to_owned());
                 }
             }
         }
         if let Some(id) = ids.first() {
             let mut fields = fields_of(item, false);
             fields.insert("updated_at_index".into(), json!(gql_i64(applied_index)));
-            ok &= host.doc_update(collection, id, fields).is_ok();
-            doc_cache.insert(key.to_owned(), id.clone());
+            if host.doc_update(collection, id, fields).is_ok() {
+                doc_cache.insert(key.to_owned(), id.clone());
+            } else {
+                ok = false;
+            }
             for dup in ids.iter().skip(1) {
                 ok &= host.doc_delete(collection, dup).is_ok();
             }
@@ -697,6 +703,13 @@ where
     true
 }
 
+impl ViewDocCache {
+    fn schedule_task(&mut self, id: &str, due: u64) {
+        self.task_repairs.insert((due, id.to_owned()));
+        self.task_deadlines.insert(id.to_owned(), due);
+    }
+}
+
 fn project_task<H: HostClient>(
     host: &mut H, group_id: &str, state: &CoordState, cache: &mut ViewDocCache, id: &str,
 ) {
@@ -714,9 +727,7 @@ fn project_task<H: HostClient>(
     }
     // Deletions remain best effort. Never retain a retry key beyond the task.
     if !ok && task.is_some() {
-        let due = host.monotonic_ms().saturating_add(1_000);
-        cache.task_repairs.insert((due, id.to_owned()));
-        cache.task_deadlines.insert(id.to_owned(), due);
+        cache.schedule_task(id, host.monotonic_ms().saturating_add(1_000));
     }
 }
 
@@ -804,7 +815,7 @@ pub fn project_coord_state<H>(
     // A snapshot replaces the previous set of tasks and pending repairs.
     cache.task_repairs.clear();
     cache.task_deadlines.clear();
-    reconcile_view(
+    let tasks_ok = reconcile_view(
         host,
         "RaftTaskView",
         "task_id",
@@ -816,6 +827,15 @@ pub fn project_coord_state<H>(
         task_fields,
         &mut cache.task_doc_ids,
     );
+    if !tasks_ok {
+        // Reconciliation cached only successful writes from this snapshot.
+        let due = host.monotonic_ms().saturating_add(1_000);
+        for task in &state.tasks {
+            if !cache.task_doc_ids.contains_key(&task.task_id) {
+                cache.schedule_task(&task.task_id, due);
+            }
+        }
+    }
 }
 
 /// O(1)-per-key incremental view projection for newly committed commands.
