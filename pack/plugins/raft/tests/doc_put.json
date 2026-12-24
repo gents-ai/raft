@@ -1,0 +1,19 @@
+{
+  "input": {
+    "argv": ["doc", "put", "fleet", "Hosts", "mini-1"],
+    "options": {"request_id": "put-1", "expected_version": 0, "body": {"hostname": "mini-1", "cores": 12, "active": true, "roles": ["watch", "ci"]}}
+  },
+  "expect": {
+    "actor_calls": {
+      "requests": [{
+        "id": "c1",
+        "actor": "raft_actor",
+        "payload": {
+          "group_id": "fleet",
+          "request_id": "put-1",
+          "command": {"op": "doc_put", "collection": "Hosts", "id": "mini-1", "expected_version": 0, "body": {"hostname": "mini-1", "cores": 12, "active": true, "roles": ["watch", "ci"]}}
+        }
+      }]
+    }
+  }
+}

@@ -585,6 +585,45 @@ theorem group_tune_applies_valid
 -- Conformance Families (replayed 1:1 against `defra-raft-core`)
 -- ============================================================================
 
+inductive DocumentGuardOutcome where
+  | applied
+  | versionMismatch
+  | notFound
+  deriving Repr, DecidableEq, BEq, ToJson
+
+/-- Check the CAS precondition before schema or capacity checks. Current zero
+    means absent. Deletion retains a positive version with live = false. -/
+def documentGuard (current : Nat) (live : Bool) (expected : Nat) (deleting : Bool) :
+    DocumentGuardOutcome :=
+  if current ≠ expected then .versionMismatch
+  else if deleting && !live then .notFound
+  else .applied
+
+theorem documentGuard_applied_iff (current : Nat) (live : Bool) (expected : Nat)
+    (deleting : Bool) :
+    documentGuard current live expected deleting = .applied ↔
+      current = expected ∧ (deleting = false ∨ live = true) := by
+  cases live <;> cases deleting <;> by_cases h : current = expected <;>
+    simp [documentGuard, h]
+
+theorem documentGuard_no_stale_create (version : Nat) (present : 0 < version) :
+    documentGuard version false 0 false = .versionMismatch := by
+  simp [documentGuard, Nat.ne_of_gt present]
+
+structure DocumentGuardInput where
+  current : Nat
+  live : Bool
+  expected : Nat
+  deleting : Bool
+  deriving Repr, ToJson
+
+@[conformance_family]
+def documentGuardFamily : Conformance.Family DocumentGuardInput DocumentGuardOutcome :=
+  { inputs := [(0, false), (4, true), (4, false)].flatMap fun (current, live) =>
+      [0, 3, 4, 5].flatMap fun expected =>
+        [false, true].map fun deleting => { current, live, expected, deleting }
+  , model := fun i => documentGuard i.current i.live i.expected i.deleting }
+
 structure KvCasInput where
   state : CoordState
   commitIndex : Nat

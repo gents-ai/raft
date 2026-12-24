@@ -1,0 +1,7 @@
+{
+  "input": {
+    "argv": ["doc", "list", "fleet", "Hosts"],
+    "options": {"limit": 17}
+  },
+  "expect": {"error": "limit must be an integer in 1..16", "next_call": {"argv": ["help"]}}
+}

@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::state_machine::{
-    validate_group_tuning, CoordState, GroupTuning, KvEntry, TaskEntry, TaskStatus,
+    documents::within_limits, validate_group_tuning, Collection, CoordState, GroupTuning, KvEntry,
+    TaskEntry, TaskStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +59,10 @@ pub struct TaskConflict {
 pub struct ReconcileResult {
     pub merged: CoordState,
     pub kv_conflicts: Vec<KvConflict>,
+    /// Unresolved collections are withheld in full, including their schemas.
+    /// Never publish a recovered directory until its conflicts are resolved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collection_conflicts: Vec<String>,
     pub task_conflicts: Vec<TaskConflict>,
     pub invalidated_lease_count: usize,
 }
@@ -261,6 +266,61 @@ fn reconcile_task_pair(
     }
 }
 
+/// Treat a collection as one unit. A collection includes its schema and
+/// tombstones, so choosing documents independently could violate its schema.
+fn reconcile_collections(
+    lca: Option<&CoordState>,
+    a: &CoordState,
+    b: &CoordState,
+) -> (BTreeMap<String, Collection>, Vec<String>) {
+    let keys = a.collections.keys().chain(b.collections.keys())
+        .chain(lca.into_iter().flat_map(|s| s.collections.keys()))
+        .collect::<BTreeSet<_>>();
+    let mut merged = BTreeMap::new();
+    let mut conflicts = a.collection_conflicts.iter()
+        .chain(&b.collection_conflicts)
+        .chain(lca.into_iter().flat_map(|s| s.collection_conflicts.iter()))
+        .cloned().collect::<BTreeSet<_>>();
+    for name in keys {
+        if conflicts.contains(name) {
+            continue;
+        }
+        let base = lca.and_then(|s| s.collections.get(name));
+        let left = a.collections.get(name);
+        let right = b.collections.get(name);
+        // There is no collection drop. Losing a base collection on either
+        // branch is incomplete history, even when both sides lack it.
+        if base.is_some() && (left.is_none() || right.is_none()) {
+            conflicts.insert(name.clone());
+            continue;
+        }
+        let chosen = if left == right || right == base {
+            left
+        } else if left == base {
+            right
+        } else {
+            None
+        };
+        if let Some(c) = chosen {
+            merged.insert(name.clone(), c.clone());
+        } else {
+            conflicts.insert(name.clone());
+        }
+    }
+    if !within_limits(&merged) {
+        // Preserve exactly what both branches agree on. This subset fits
+        // either source budget. Never pick winners by branch or key order.
+        merged.retain(|name, _| {
+            let agreed = a.collections.get(name) == b.collections.get(name);
+            if !agreed {
+                conflicts.insert(name.clone());
+            }
+            agreed
+        });
+    }
+    (merged, conflicts.into_iter().collect())
+}
+
 /// Lean owner: `DefraRaft.Recovery.reconcileForkedState`.
 pub fn reconcile_forked_state(
     lca: Option<&CoordState>,
@@ -322,6 +382,7 @@ pub fn reconcile_forked_state(
         GroupTuning::default()
     };
 
+    let (collections, collection_conflicts) = reconcile_collections(lca, branch_a, branch_b);
     let merged = CoordState {
         last_applied_index: 0,
         clock_tick: branch_a.clock_tick.max(branch_b.clock_tick),
@@ -331,6 +392,8 @@ pub fn reconcile_forked_state(
             .saturating_add(1),
         tuning,
         kv: merged_kv,
+        collections,
+        collection_conflicts: collection_conflicts.iter().cloned().collect(),
         leases: Vec::new(),
         barriers: Vec::new(),
         votes: Vec::new(),
@@ -341,6 +404,7 @@ pub fn reconcile_forked_state(
     ReconcileResult {
         merged,
         kv_conflicts,
+        collection_conflicts,
         task_conflicts,
         invalidated_lease_count,
     }

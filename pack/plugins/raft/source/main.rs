@@ -7,7 +7,9 @@
 //!
 //! Writes route directly to the sibling `raft_actor` background WASM actor via
 //! pack-scoped `actor_calls` RPC (zero `RaftCommand` documents in DefraDB);
-//! reads query the projected DefraDB view collections directly via `data_calls`.
+//! document reads use the actor. Other reads query projected DefraDB views.
+
+mod documents;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
@@ -66,6 +68,11 @@ fn canonical_action(argv: &[String]) -> (&'static str, &[String]) {
         ("cluster", "transfer-leader") | ("cluster", "transfer_leader") => ("transfer_leader", rest),
         ("cluster", "status") | ("cluster", "inspect") | ("inspect", "cluster") => ("cluster_status", rest),
         ("status", _) => ("cluster_status", argv.get(1..).unwrap_or(&[])),
+        ("collection", "create") => ("collection_create", rest),
+        ("doc", "put") => ("doc_put", rest),
+        ("doc", "delete") => ("doc_delete", rest),
+        ("doc", "get") => ("doc_get", rest),
+        ("doc", "list") => ("doc_list", rest),
         ("kv", "get") | ("get", "kv") => ("kv_get", rest),
         ("kv", "put") | ("put", "kv") => ("kv_put", rest),
         ("kv", "cas") | ("cas", "kv") => ("kv_cas", rest),
@@ -188,12 +195,14 @@ fn handle(input: &Value) -> Result<Value, Value> {
     let argv: Vec<String> = input
         .get("argv")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .map(|arr| arr.iter().map(|v| v.as_str().map(str::to_owned)
+            .ok_or_else(|| err_help("argv entries must be strings"))).collect::<Result<_, _>>())
+        .transpose()?
         .unwrap_or_default();
     let opts = input
         .get("options")
-        .and_then(Value::as_object)
-        .cloned()
+        .map(|v| v.as_object().cloned().ok_or_else(|| err_help("options must be an object")))
+        .transpose()?
         .unwrap_or_default();
 
     let (action, args) = canonical_action(&argv);
@@ -202,7 +211,7 @@ fn handle(input: &Value) -> Result<Value, Value> {
 
     let out = match action {
         "help" => json!({
-            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster peers|create|status|config|tune|add-voter|add-learner|promote|remove-member|transfer-leader, recovery inspect|checkpoint|reconcile, kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast. Writes execute synchronously via sibling `raft_actor` RPC; actor DID options default to caller_did when omitted.",
+            "answer": "etcdctl-style Raft commands (`{argv, options}`): cluster peers|create|status|config|tune|add-voter|add-learner|promote|remove-member|transfer-leader, recovery inspect|checkpoint, collection create, doc put|delete|get|list (reads default to quorum), kv get|put|cas|del, lock status|acquire|renew|release, queue enqueue|claim|heartbeat|ack|nack|fail|inspect|list, barrier arrive, vote propose|cast. Writes execute synchronously via sibling `raft_actor` RPC; actor DID options default to caller_did when omitted.",
             "next_call": { "argv": ["cluster", "peers"] }
         }),
         "cluster_peers" => query_view(
@@ -228,7 +237,8 @@ fn handle(input: &Value) -> Result<Value, Value> {
                 64,
                 &[
                     "group_id", "self_did", "role", "term", "leader_did",
-                    "commit_index", "applied_index", "voters_json", "learners_json",
+                    "last_log_index", "commit_index", "applied_index", "snapshot_index",
+                    "quorum_losses", "membership_pending", "halted", "voters_json", "learners_json",
                 ],
                 |rows| {
                     let best = rows
@@ -338,6 +348,10 @@ fn handle(input: &Value) -> Result<Value, Value> {
                 &["group_id", "checkpoint_id", "parent_checkpoint_id", "term", "last_index", "voters_json", "state_sha256"],
                 |rows| analyze_checkpoint_rows(&group_id, rows),
             )
+        }
+        "collection_create" | "doc_put" | "doc_delete" | "doc_get" | "doc_list" => {
+            let cmd = documents::command(action, args, &opts)?;
+            submit_command(input, &group_id, &opts, cmd)?
         }
         write_op => {
             let cmd = build_write_command(write_op, &argv, args, &opts)?;
@@ -463,11 +477,7 @@ fn build_write_command(
             "fencing_token": opt_u64(opts, "fencing_token", 0), "error": opt_json_str(opts, "error")
         }),
         "recovery_checkpoint" => json!({ "op": "recovery_checkpoint" }),
-        "recovery_reconcile" => json!({
-            "op": "recovery_reconcile",
-            "head_a_id": opts.get("head_a_id").and_then(Value::as_str).map(str::to_owned),
-            "head_b_id": opts.get("head_b_id").and_then(Value::as_str).map(str::to_owned)
-        }),
+        "recovery_reconcile" => return Err(err_help("fork reconciliation is available only through the core library")),
         _ => return Err(err_help(format!("unknown raft command `{}`", argv.join(" ")))),
     };
     Ok(body)
@@ -480,39 +490,35 @@ fn submit_command(
     cmd: Value,
 ) -> Result<Value, Value> {
     require_nonempty(group_id, "group_id")?;
-    let request_id = opts
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| err_help("missing required unique `options.request_id` for Raft command submission"))?;
-    if let Some(raw) = input
-        .get("actor_results")
-        .and_then(Value::as_object)
-        .and_then(|map| map.get("c1"))
-    {
-        if raw.get("ok").and_then(Value::as_bool) == Some(true) {
-            return Ok(raw
-                .get("payload")
-                .cloned()
-                .unwrap_or_else(|| json!({ "status": "committed", "group_id": group_id, "request_id": request_id })));
-        }
-        let msg = raw
-            .get("error")
+    let op = json_str(&cmd, "op");
+    let read = matches!(op, "doc_get" | "doc_list");
+    let mut payload = json!({ "group_id": group_id });
+    if !read {
+        let request_id = opts
+            .get("request_id")
             .and_then(Value::as_str)
-            .unwrap_or("raft_actor call failed");
-        return Ok(json!({ "error": msg }));
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| err_help("missing required unique `options.request_id` for Raft command submission"))?;
+        payload["request_id"] = json!(request_id);
     }
+    if let Some(results) = input.get("actor_results") {
+        let raw = &results["c1"];
+        if raw["ok"] != true {
+            return Ok(json!({ "error": raw["error"].as_str().unwrap_or("raft_actor call failed") }));
+        }
+        let reply = &raw["payload"];
+        if !reply.is_object() {
+            return Err(json!({ "error": "missing raft_actor reply payload" }));
+        }
+        if read || matches!(op, "collection_create" | "doc_put" | "doc_delete") {
+            documents::check_reply(&payload, &cmd, reply)?;
+        }
+        return Ok(reply.clone());
+    }
+    payload["command"] = cmd;
     Ok(json!({
         "actor_calls": {
-            "requests": [{
-                "id": "c1",
-                "actor": "raft_actor",
-                "payload": {
-                    "group_id": group_id,
-                    "request_id": request_id,
-                    "command": cmd
-                }
-            }]
+            "requests": [{ "id": "c1", "actor": "raft_actor", "payload": payload }]
         }
     }))
 }

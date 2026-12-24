@@ -1,0 +1,19 @@
+{
+  "input": {
+    "argv": ["doc", "delete", "fleet", "Hosts", "mini-1"],
+    "options": {"request_id": "del-1", "expected_version": 7}
+  },
+  "expect": {
+    "actor_calls": {
+      "requests": [{
+        "id": "c1",
+        "actor": "raft_actor",
+        "payload": {
+          "group_id": "fleet",
+          "request_id": "del-1",
+          "command": {"op": "doc_delete", "collection": "Hosts", "id": "mini-1", "expected_version": 7}
+        }
+      }]
+    }
+  }
+}
